@@ -696,6 +696,17 @@ static class AtmosphereShaders
             vec3 hv = normalize(v + l);
             float nl = clamp(dot(n, l), 0.0, 1.0), lh = clamp(dot(l, hv), 0.0, 1.0), nh = clamp(dot(n, hv), 0.0, 1.0), nv = clamp(dot(n, v), 0.0, 1.0);
             float rough = 1.0 - gloss * 0.99, alpha = rough * rough, alphaSqr = alpha * alpha;
+            #ifdef MEITOU_FRAGMENT
+            vec3 specAaDx = dFdx(n);
+            vec3 specAaDy = dFdy(n);
+            if (uLightModel.x > 0.5)
+            {
+                // Tokuyoshi & Kaplanyan screen-space normal-variance roughness widening (sigma^2 = 0.25, threshold = 0.18 in alpha^2 space).
+                float specVar = 0.25 * (dot(specAaDx, specAaDx) + dot(specAaDy, specAaDy));
+                alphaSqr = min(alphaSqr + min(2.0 * specVar, 0.18), 1.0);
+                alpha = sqrt(alphaSqr);
+            }
+            #endif
             float denom = max(1e-6, nh * nh * (alphaSqr - 1.0) + 1.0);
             float D = alphaSqr / (PI * denom * denom);
             float fresnel = exp2((-5.55473 * lh - 6.98316) * lh);
@@ -847,6 +858,17 @@ static class AtmosphereShaders
             msPlaneSet = false;
             gloss = clamp(gloss, 0.0, 1.0);
             float roughness = 1.0 - gloss * 0.99, a = roughness * roughness, a2 = a * a;
+            #if defined(MEITOU_FRAGMENT) && !defined(TERRAIN_RESOLVE)
+            vec3 specAaDx = dFdx(n);
+            vec3 specAaDy = dFdy(n);
+            if (uLightModel.x > 0.5)
+            {
+                // Tokuyoshi & Kaplanyan screen-space normal-variance roughness widening (sigma^2 = 0.25, threshold = 0.18 in alpha^2 space).
+                float specVar = 0.25 * (dot(specAaDx, specAaDx) + dot(specAaDy, specAaDy));
+                a2 = min(a2 + min(2.0 * specVar, 0.18), 1.0);
+                a = sqrt(a2);
+            }
+            #endif
             vec3 diffuse = ATMO_PI * diffuseNl * sun * fresnelDiffuse;
             vec3 sunGlint = vec3(0.0);
             if (nl > 0.0 && sunReaches)

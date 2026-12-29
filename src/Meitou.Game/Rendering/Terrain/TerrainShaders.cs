@@ -3753,11 +3753,13 @@ static partial class TerrainShaders
         + $"            if ({(far ? "resolveNear" : "!resolveNear")}) discard;";
 
     /// <summary>
-    /// <paramref name="f"/> with its point, normal and steps rebuilt from the prepass and the scene's depth instead of the rasteriser's.
+    /// <paramref name="f"/> with its point, normal and steps rebuilt from the prepass and the scene's depth instead of the rasteriser's,
+    /// defining <c>TERRAIN_RESOLVE</c> so shared lighting omits screen-space derivatives.
     /// </summary>
     static string ResolvedPointPatches(string f)
     {
-        f = f.Insert(f.IndexOf('\n') + 1, "vec3 resolveWorldDx, resolveWorldDy, resolveShiftDx, resolveShiftDy;\n");
+        f = f.Insert(f.IndexOf('\n') + 1,
+            "#define TERRAIN_RESOLVE 1\nvec3 resolveWorldDx, resolveWorldDy, resolveShiftDx, resolveShiftDy;\n");
         f = ResolvePatch(f, "in vec3 vWorld;", "vec3 vWorld;");
         f = ResolvePatch(f, "in vec3 vNormal;", "vec3 vNormal;");
         f = ResolvePatch(f, "in vec2 vCliffBlend;", "vec2 vCliffBlend = vec2(0.5);");

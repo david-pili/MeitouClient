@@ -40,7 +40,14 @@ the microfacet denominator's 1/4, so against its own diffuse (a light of irradia
 (`lightPunctualMultiScatter`, cubic fit to `LightingFuncGGX_OPT3`'s directional albedo `Ess(α, N·V)` clamped to `[0.25, 1]`; KenshiNative's
 `knPunctualMultiScatter`). Under planetshine at night (`uAtmoSun.y` below `Planetshine.NoneAbove`, where `uAtmoSunLight` is boosted 60× for diffuse
 visibility), `kenshiLight` keeps a tiny roughness floor (`specA >= 0.04`), eases `pbrspec`'s 7.75× boost back to 1.0, and multiplies direct specular by
-`atmoSkyFogVis()` so dust storms and thick weather fog do not leave bright highlights under an occluded sky. The sky's reflection (`LazarovEnvironmentBRDF`) is not a punctual light and keeps its level.
+`atmoSkyFogVis()` so dust storms and thick weather fog do not leave bright highlights under an occluded sky. Under `pbrspec` (`uLightModel.x > 0.5`), fragment stages (`MEITOU_FRAGMENT`) also apply Tokuyoshi & Kaplanyan screen-space normal-variance
+roughness widening ($\sigma^2 = 0.25$, $\tau = 0.18$ in $\alpha^2$ space, capped at $1$) in `kenshiLight` and `rttLight` (hoisted
+outside dynamic branches; `CharacterVisibilityShaders` substitutes analytical triangle-plane derivatives `vbGeometricDx`/`vbGeometricDy`
+for `dFdx(n)`/`dFdy(n)`, while `TerrainShaders` resolved passes define `TERRAIN_RESOLVE` to omit screen-space derivatives per their
+no-rasterizer-derivative contract since biome normal maps are already MIP-filtered via `textureGrad`), widening punctual sun and lamp
+lobes (`sunGlint`, `lampLight`) while keeping `gloss`, `envSpecular`, and `giAlbedoOut` unchanged (Verified: `AtmosphereShaders`,
+`CharacterVisibilityShaders`, `TerrainShaders`). **Verified** (RADV GFX1201, Mesa `26.3.3`): steady-state frame cost is neutral
+(`-0.024 ms` / `-0.07%` on `swamp` 4K, `+0.021 ms` / `+0.29%` on `bark` 1440p) with `0.0000` Faithful parity. The sky's reflection (`LazarovEnvironmentBRDF`) is not a punctual light and keeps its level.
 
 ### The irradiance and specular cubes (Verified: the files, `DdsReader`)
 

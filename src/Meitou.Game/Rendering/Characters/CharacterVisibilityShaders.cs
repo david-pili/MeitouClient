@@ -282,13 +282,17 @@ static partial class CharacterVisibilityShaders
     }
 
     /// <summary>
-    /// The atmosphere text for the resolve: the shadow's own plane from the triangle (<c>vbShadowDx</c>, the shadow point's derivatives) and the
-    /// ambient map's footprint from the fragment's (its one caller passes <c>vWorld</c>).
+    /// The atmosphere text for the resolve: the shadow's own plane from the triangle (<c>vbShadowDx</c>, the shadow point's derivatives), the
+    /// normal's derivatives from the triangle (<c>vbGeometricDx</c>, <c>vbGeometricDy</c>; the resolve's early <c>{ discard; return; }</c> exits
+    /// background lanes so hardware quad derivatives would read undefined neighbours) and the ambient map's footprint from the fragment's (its one
+    /// caller passes <c>vWorld</c>).
     /// </summary>
     static string ResolveLighting(string lighting)
     {
         // Both places that take the plane: kenshiLight's (msPlane, where every lane of the quad is) and the lookup's own fallback.
         lighting = Require(lighting, "cross(dFdx(world), dFdy(world))", "cross(vbShadowDx, vbShadowDy)");
+        lighting = Require(lighting, "dFdx(n)", "vbGeometricDx");
+        lighting = Require(lighting, "dFdy(n)", "vbGeometricDy");
         return Require(lighting, "texture(uAtmoAmbientMap, (world.xz + uAtmoMaps.w) / (2.0 * uAtmoMaps.w))",
             "textureGrad(uAtmoAmbientMap, (world.xz + uAtmoMaps.w) / (2.0 * uAtmoMaps.w), vWorldDx.xz / (2.0 * uAtmoMaps.w), vWorldDy.xz / (2.0 * uAtmoMaps.w))");
     }
