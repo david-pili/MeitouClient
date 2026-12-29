@@ -141,7 +141,11 @@ sealed unsafe class GiDebugPass : IDisposable
         var cmd = (CommandList)_ctx.BeginNative("gi debug");
         cmd.BeginLabel("gi debug");
         ((CommandList)cmd).Barrier(BarrierBatch.Full);
-        var image = new DescriptorImageInfo(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(depth.View().Index), ImageLayout.General);
+        cmd.TransitionToRead(depth);
+        cmd.TransitionLayout(_output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        var image = new DescriptorImageInfo(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(depth.View().Index),
+            _ctx.Device.ReadLayout(depth.Desc));
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_output.View().Index), ImageLayout.General);
         var top = scene.Top.Handle;
         var asWrite = new WriteDescriptorSetAccelerationStructureKHR

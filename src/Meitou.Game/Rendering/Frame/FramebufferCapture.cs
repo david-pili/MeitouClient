@@ -60,12 +60,25 @@ public static unsafe class FramebufferCapture
         try
         {
             var cb = device.BeginImmediate();
+            var srcLayout = device.TransferSrcLayout;
+            var barriers = new List<Vk.ImageMemoryBarrier2>(1);
+            device.PlanTransition(target.Index, 0, 1, 0, 1, srcLayout, Vk.PipelineStageFlags2.TransferBit, Vk.AccessFlags2.TransferReadBit, barriers);
+            GpuContext.FlushBarriers(device.Vk, cb, barriers);
+
             var region = new Vk.BufferImageCopy
             {
                 ImageSubresource = new Vk.ImageSubresourceLayers(Vk.ImageAspectFlags.ColorBit, 0, 0, 1),
                 ImageExtent = new Vk.Extent3D((uint)w, (uint)h, 1),
             };
-            device.Vk.CmdCopyImageToBuffer(cb, device.NativeImage(target), Vk.ImageLayout.General, buffer.Buffer, 1, &region);
+            device.Vk.CmdCopyImageToBuffer(cb, device.NativeImage(target), srcLayout, buffer.Buffer, 1, &region);
+
+            if (target.Desc.Use.HasFlag(TextureUse.Sampled))
+            {
+                device.PlanTransition(target.Index, 0, 1, 0, 1, device.ReadLayout(false), Vk.PipelineStageFlags2.AllCommandsBit,
+                    Vk.AccessFlags2.ShaderReadBit, barriers);
+                GpuContext.FlushBarriers(device.Vk, cb, barriers);
+            }
+
             device.EndImmediate(cb);
             device.Allocator.Invalidate(buffer.Allocation);
             return halfFloat

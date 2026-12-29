@@ -161,7 +161,15 @@ public sealed unsafe class NgxDlssUpscaler : IUpscaler
 
             var p = _parameters;
 
-            // Every native image stays in GENERAL: NGX reads the inputs as sampled images and writes the output as a storage image.
+            // NGX reads inputs in read-only optimal layouts and writes Output as a GENERAL storage image.
+            list.TransitionToRead(i.Colour);
+            list.TransitionToRead(i.Depth);
+            list.TransitionToRead(i.Motion);
+            if (i.Reactive is not null) list.TransitionToRead(i.Reactive);
+            if (i.Exposure is not null) list.TransitionToRead(i.Exposure);
+            list.TransitionLayout(i.Output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+                AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+
             var colour = Resource(i.Colour);
             var depth = Resource(i.Depth);
             var motion = Resource(i.Motion);

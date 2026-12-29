@@ -425,9 +425,9 @@ public sealed unsafe partial class PostProcess
         {
             int w = Math.Max(_width >> m, 1);
             int h = Math.Max(_height >> m, 1);
-            Bind(level.P, level.Packed, _gtaoPacked);
+            if (level.Packed.IsValid) level.P.Bind(level.Packed, Sampled(_gtaoPacked!) with { View = _gtaoPacked!.Texture.View(m - 1, 1) });
             SetGtaoReach(level.P, level.Reach);
-            level.P.Set(level.From, m - 1, 2 * MathF.Tan(_fovY * 0.5f) / _height);
+            level.P.Set(level.From, 0, 2 * MathF.Tan(_fovY * 0.5f) / _height);
             Draw(level.P, new RenderTarget(_gtaoPacked!.Texture.Attachment(m), LoadOp.Load, default), _gtaoPacked.Format, w, h, w, h);
         }
     }

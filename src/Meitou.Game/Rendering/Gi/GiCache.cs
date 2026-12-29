@@ -469,8 +469,9 @@ sealed unsafe class GiCache(GpuContext ctx, GiScene scene, GiProbes probes, int 
         DescriptorImageInfo sunMapInfo;
         if (sunMap is { } sm)
         {
+            cmd.TransitionToRead(sm.Texture);
             sunMapInfo = new DescriptorImageInfo(ctx.Device.SamplerAt(_nearest.Index), ctx.Device.ViewAt(sm.Texture.View().Index),
-                ImageLayout.General);
+                ctx.Device.ReadLayout(sm.Texture.Desc));
             writes[count++] = ImageWrite(19, &sunMapInfo);
         }
 

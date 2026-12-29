@@ -207,7 +207,7 @@ public sealed unsafe class DlssUpscaler : IUpscaler
         var list = (CommandList)_ctx.BeginNative("dlss upscale");
         try
         {
-            r = Tag(i, token, list.Handle.Handle);
+            r = Tag(i, token, list);
             if (!Succeeded(r)) return Fail($"slSetTagForFrame failed ({r})");
 
             void* input = _viewport;
@@ -229,10 +229,18 @@ public sealed unsafe class DlssUpscaler : IUpscaler
     }
 
     /// <summary>
-    /// Tags this frame's images, valid until the evaluation; every native image stays in GENERAL.
+    /// Transitions and tags this frame's images, valid until the evaluation (inputs in read layout, output in GENERAL).
     /// </summary>
-    int Tag(UpscaleInputs i, nint token, nint cb)
+    int Tag(UpscaleInputs i, nint token, CommandList list)
     {
+        list.TransitionToRead(i.Depth);
+        list.TransitionToRead(i.Motion);
+        list.TransitionToRead(i.Colour);
+        list.TransitionLayout(i.Output, Silk.NET.Vulkan.ImageLayout.General, Silk.NET.Vulkan.PipelineStageFlags2.AllCommandsBit,
+            Silk.NET.Vulkan.AccessFlags2.MemoryReadBit | Silk.NET.Vulkan.AccessFlags2.MemoryWriteBit, recordTouched: true);
+        if (i.Reactive is not null) list.TransitionToRead(i.Reactive);
+        if (i.Exposure is not null) list.TransitionToRead(i.Exposure);
+
         var depth = Resource(_ctx, i.Depth);
         var motion = Resource(_ctx, i.Motion);
         var colour = Resource(_ctx, i.Colour);
@@ -250,7 +258,7 @@ public sealed unsafe class DlssUpscaler : IUpscaler
         // reactive mask. Observed: the CNN presets (e.g. E) use it, DLSS 310's default transformer preset ignores it.
         if (i.Reactive is not null) tags[count++] = SlTypes.Tag(&reactive, BufferBiasCurrentColorHint, ValidUntilEvaluate);
         if (i.Exposure is not null) tags[count++] = SlTypes.Tag(&exposure, BufferExposure, ValidUntilEvaluate);
-        return _sl.SetTagForFrame(token, _viewport, tags, count, cb);
+        return _sl.SetTagForFrame(token, _viewport, tags, count, list.Handle.Handle);
     }
 
     /// <summary>

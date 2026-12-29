@@ -148,10 +148,11 @@ public sealed unsafe class DlssFrameGeneration : IFrameGenerator
         var list = (CommandList)_ctx.BeginNative("dlss-g depth and motion");
         try
         {
-            var vk = _ctx.Device.Vk;
-            FrameGeneration.Flip(vk, list.Handle, _ctx.Device.NativeImage(i.Depth), _ctx.Device.NativeImage(depth), i.RenderWidth, i.RenderHeight);
-            FrameGeneration.Flip(vk, list.Handle, _ctx.Device.NativeImage(i.Motion), _ctx.Device.NativeImage(motion), i.RenderWidth, i.RenderHeight);
+            FrameGeneration.Flip(list, _ctx.Device, i.Depth, depth, i.RenderWidth, i.RenderHeight);
+            FrameGeneration.Flip(list, _ctx.Device, i.Motion, motion, i.RenderWidth, i.RenderHeight);
             Barrier(list);
+            list.TransitionToRead(depth);
+            list.TransitionToRead(motion);
             rc = TagPair(token, list.Handle.Handle, depth, BufferDepth, motion, BufferMotionVectors);
         }
         finally
@@ -208,12 +209,13 @@ public sealed unsafe class DlssFrameGeneration : IFrameGenerator
         {
             if (!topDown)
             {
-                var vk = _ctx.Device.Vk;
-                FrameGeneration.Flip(vk, list.Handle, _ctx.Device.NativeImage(world), _ctx.Device.NativeImage(picture), _displayWidth, _displayHeight);
-                FrameGeneration.Flip(vk, list.Handle, _ctx.Device.NativeImage(ui), _ctx.Device.NativeImage(overlay), _displayWidth, _displayHeight);
+                FrameGeneration.Flip(list, _ctx.Device, world, picture, _displayWidth, _displayHeight);
+                FrameGeneration.Flip(list, _ctx.Device, ui, overlay, _displayWidth, _displayHeight);
             }
 
             Barrier(list, fromColourAttachment: topDown);
+            list.TransitionToRead(picture);
+            list.TransitionToRead(overlay);
             rc = TagPair(token, list.Handle.Handle, picture, BufferHudlessColor, overlay, BufferUiColorAndAlpha);
         }
         finally

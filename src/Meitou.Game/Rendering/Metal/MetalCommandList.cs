@@ -250,7 +250,25 @@ public sealed class MetalCommandList : IGpuCommandList
         var attachment = attachments.Object(index);
         attachment.Texture = _ctx.ViewTexture(target.View);
         attachment.LoadAction = LoadAction(target.Load);
-        attachment.StoreAction = _ctx.StoreActionFor(target.View, depth: false);
+        if (!target.ResolveView.IsNull)
+        {
+            attachment.ResolveTexture = _ctx.ViewTexture(target.ResolveView);
+            attachment.ResolveLevel = 0;
+            attachment.ResolveSlice = 0;
+            attachment.StoreAction = target.Discard
+                ? MTLStoreAction.MultisampleResolve
+                : MTLStoreAction.StoreAndMultisampleResolve;
+        }
+        else
+        {
+            attachment.ResolveTexture = default;
+            attachment.ResolveLevel = 0;
+            attachment.ResolveSlice = 0;
+            attachment.StoreAction = target.Discard
+                ? MTLStoreAction.DontCare
+                : _ctx.StoreActionFor(target.View, depth: false);
+        }
+
         attachment.ClearColor = new MTLClearColor { red = target.Clear.R, green = target.Clear.G, blue = target.Clear.B, alpha = target.Clear.A };
         attachments.SetObject(attachment, index);
     }

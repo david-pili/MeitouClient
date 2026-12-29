@@ -4317,20 +4317,8 @@ public sealed unsafe class WaterRenderer : IDisposable
     /// <summary>
     /// Vulkan's depth copy into <see cref="_sceneDepthCopy"/>.
     /// </summary>
-    void CopyDepthVulkan(GpuContext vulkan, IGpuCommandList cmd, GpuTexture sceneDepth)
-    {
-        var d = sceneDepth.Desc;
-
-        // Same size and format: a copy (blitting into a depth format is not guaranteed, BLIT_DST), as ShadowPass.CaptureDepth.
-        var region = new Silk.NET.Vulkan.ImageCopy
-        {
-            SrcSubresource = new Silk.NET.Vulkan.ImageSubresourceLayers(Silk.NET.Vulkan.ImageAspectFlags.DepthBit, 0, 0, 1),
-            DstSubresource = new Silk.NET.Vulkan.ImageSubresourceLayers(Silk.NET.Vulkan.ImageAspectFlags.DepthBit, 0, 0, 1),
-            Extent = new Silk.NET.Vulkan.Extent3D((uint)d.Width, (uint)d.Height, 1),
-        };
-        vulkan.Device.Vk.CmdCopyImage(((CommandList)cmd).Handle, vulkan.Device.NativeImage(sceneDepth), Silk.NET.Vulkan.ImageLayout.General,
-            vulkan.Device.NativeImage(_sceneDepthCopy!), Silk.NET.Vulkan.ImageLayout.General, 1, &region);
-    }
+    void CopyDepthVulkan(GpuContext vulkan, IGpuCommandList cmd, GpuTexture sceneDepth) =>
+        ((CommandList)cmd).CopyTexture(sceneDepth, _sceneDepthCopy!);
 
     /// <summary>
     /// Whether the scene needs <see cref="CaptureScene"/> before its water.

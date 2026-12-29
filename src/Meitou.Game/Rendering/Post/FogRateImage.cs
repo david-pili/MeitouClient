@@ -321,13 +321,8 @@ sealed unsafe class FogRateImage(PostProcess post)
         var gpu = post.Gpu;
         ref var slot = ref _rateReadbacks[_rateReadbackNext];
         slot.Buffer ??= ReadbackBuffer.Create(gpu, (ulong)image.Width * (ulong)image.Height, "fog rate readback");
-        var region = new Vk.BufferImageCopy
-        {
-            ImageSubresource = new Vk.ImageSubresourceLayers(Vk.ImageAspectFlags.ColorBit, 0, 0, 1),
-            ImageExtent = new Vk.Extent3D((uint)image.Width, (uint)image.Height, 1),
-        };
-        gpu.Device.Vk.CmdCopyImageToBuffer(((CommandList)cmd).Handle, gpu.Device.NativeImage(image.Texture), Vk.ImageLayout.General,
-            gpu.Device.BufferAt(slot.Buffer.Handle.Index), 1, &region);
+        ((CommandList)cmd).CopyTextureToBuffer(image.Texture, 0, 0, new PixelRect(0, 0, (uint)image.Width, (uint)image.Height),
+            slot.Buffer.Handle, 0);
         cmd.Order();
         slot.Frame = gpu.Frame.Number;
         _rateReadbackNext = (_rateReadbackNext + 1) % _rateReadbacks.Length;

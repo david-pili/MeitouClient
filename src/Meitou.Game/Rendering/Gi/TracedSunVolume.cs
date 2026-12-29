@@ -295,6 +295,10 @@ sealed unsafe class TracedSunVolume : IDisposable
         };
         var records = new DescriptorBufferInfo(_ctx.Device.BufferAt(scene.Records.Buffer.Index), scene.Records.Offset, scene.Records.Size);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(constants.Handle.Index), constants.Offset, (ulong)sizeof(Params));
+        cmd.TransitionLayout(volume, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionLayout(cache, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(volume.View().Index), ImageLayout.General);
         var kept = new DescriptorImageInfo(default, _ctx.Device.ViewAt(cache.View().Index), ImageLayout.General);
 

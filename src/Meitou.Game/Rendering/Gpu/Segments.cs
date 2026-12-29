@@ -79,6 +79,7 @@ public sealed unsafe partial class GpuContext
 
         cmd.EndLabel();
         Device.Faults.Markers?.End(_segment.Handle, _segmentMarker);
+        EndSegmentLayouts(_segment);
         FullBarrier(_segment.Handle);
         _segment = null;
     }

@@ -14,6 +14,32 @@ namespace Meitou.Game.Rendering.Gpu.Core;
 public readonly record struct BufferEntry(Silk.NET.Vulkan.Buffer Buffer, BufferAllocation? Allocation);
 
 /// <summary>
+/// Active Vulkan image layout strategy selected by <c>MEITOU_OPTIMAL_LAYOUTS</c> (<c>general</c>, <c>unified</c>, or <c>optimal</c>).
+/// </summary>
+public enum VulkanLayoutMode
+{
+    /// <summary>
+    /// All images stay in <see cref="ImageLayout.General"/> everywhere without explicit extension opt-in.
+    /// </summary>
+    General,
+
+    /// <summary>
+    /// Enables <c>VK_KHR_unified_image_layouts</c> while keeping <see cref="ImageLayout.General"/> everywhere (falls back to <see cref="General"/>).
+    /// </summary>
+    Unified,
+
+    /// <summary>
+    /// Tracks per-subresource image layouts and inserts explicit layout transitions between optimal Vulkan image layouts.
+    /// </summary>
+    Optimal,
+}
+
+/// <summary>
+/// Metadata cached per view index so descriptor and attachment paths can resolve owning texture, subresource range, and depth aspect in O(1).
+/// </summary>
+public readonly record struct ViewMeta(int TextureIndex, int BaseLevel, int Levels, int BaseLayer, int Layers, bool IsDepth);
+
+/// <summary>
 /// A texture the backend made: its image, the allocation behind it (null when borrowed) and its description.
 /// </summary>
 public readonly record struct TextureEntry(Image Image, ImageAllocation? Allocation, bool Owned, TextureDesc Desc);
@@ -92,11 +118,22 @@ public sealed unsafe class VulkanDevice : IDisposable
     bool _disposed;
 
     /// <summary>
+    /// Parses <c>MEITOU_OPTIMAL_LAYOUTS</c> (<c>general</c>, <c>unified</c>, or <c>optimal</c>, case-insensitive; defaults to <c>unified</c>).
+    /// </summary>
+    static VulkanLayoutMode RequestedLayoutMode() => Environment.GetEnvironmentVariable("MEITOU_OPTIMAL_LAYOUTS")?.Trim().ToLowerInvariant() switch
+    {
+        "general" => VulkanLayoutMode.General,
+        "optimal" => VulkanLayoutMode.Optimal,
+        _ => VulkanLayoutMode.Unified,
+    };
+
+    /// <summary>
     /// Stores the options and loads the Vulkan API; the instance and device are made by <see cref="Initialize"/>.
     /// </summary>
     VulkanDevice(VulkanDeviceOptions options)
     {
         this._options = options;
+        LayoutMode = RequestedLayoutMode();
         Vk = Vk.GetApi();
     }
 
@@ -314,6 +351,60 @@ public sealed unsafe class VulkanDevice : IDisposable
     public bool HasPageableMemory { get; private set; }
 
     /// <summary>
+    /// Active image layout strategy (<c>MEITOU_OPTIMAL_LAYOUTS</c>: <see cref="VulkanLayoutMode.General"/>, <see cref="VulkanLayoutMode.Unified"/>,
+    /// or <see cref="VulkanLayoutMode.Optimal"/>).
+    /// </summary>
+    public VulkanLayoutMode LayoutMode { get; private set; }
+
+    /// <summary>
+    /// Whether <c>VK_KHR_unified_image_layouts</c> is enabled on the logical device.
+    /// </summary>
+    public bool HasUnifiedImageLayouts { get; private set; }
+
+    /// <summary>
+    /// True when <see cref="LayoutMode"/> is <see cref="VulkanLayoutMode.Optimal"/>.
+    /// </summary>
+    public bool OptimalLayouts => LayoutMode == VulkanLayoutMode.Optimal;
+
+    /// <summary>
+    /// Read-only shader sampling layout for colour or depth images in the active layout mode.
+    /// </summary>
+    public ImageLayout ReadLayout(bool isDepth) =>
+        !OptimalLayouts ? ImageLayout.General : isDepth ? ImageLayout.DepthStencilReadOnlyOptimal : ImageLayout.ShaderReadOnlyOptimal;
+
+    /// <summary>
+    /// Read-only shader sampling layout for <paramref name="desc"/>: only textures with <see cref="TextureUse.DepthTarget"/> may enter
+    /// <see cref="ImageLayout.DepthStencilReadOnlyOptimal"/>; sampled-only depth images (e.g. stand-ins) use <see cref="ImageLayout.ShaderReadOnlyOptimal"/>.
+    /// </summary>
+    public ImageLayout ReadLayout(TextureDesc desc) => ReadLayout(desc.IsDepth && desc.Use.HasFlag(TextureUse.DepthTarget));
+
+    /// <summary>
+    /// Colour attachment layout in the active layout mode.
+    /// </summary>
+    public ImageLayout ColorAttachmentLayout => OptimalLayouts ? ImageLayout.ColorAttachmentOptimal : ImageLayout.General;
+
+    /// <summary>
+    /// Depth attachment layout (writable or read-only) in the active layout mode.
+    /// </summary>
+    public ImageLayout DepthAttachmentLayout(bool readOnly = false) =>
+        !OptimalLayouts ? ImageLayout.General : readOnly ? ImageLayout.DepthStencilReadOnlyOptimal : ImageLayout.DepthStencilAttachmentOptimal;
+
+    /// <summary>
+    /// Fragment shading rate attachment layout in the active layout mode.
+    /// </summary>
+    public ImageLayout ShadingRateLayout => OptimalLayouts ? ImageLayout.FragmentShadingRateAttachmentOptimalKhr : ImageLayout.General;
+
+    /// <summary>
+    /// Transfer source layout in the active layout mode.
+    /// </summary>
+    public ImageLayout TransferSrcLayout => OptimalLayouts ? ImageLayout.TransferSrcOptimal : ImageLayout.General;
+
+    /// <summary>
+    /// Transfer destination layout in the active layout mode.
+    /// </summary>
+    public ImageLayout TransferDstLayout => OptimalLayouts ? ImageLayout.TransferDstOptimal : ImageLayout.General;
+
+    /// <summary>
     /// Guards the handle tables below. They are added to from any thread (the allocator's callers, the recording jobs' views) under this lock and
     /// read without it (an index never moves). Slots are not reused: the renderers' caches compare views and buffers by index, so a reused slot would
     /// pass for the old resource. A released one is cleared once no frame in flight can read it, so what it held goes to the GC.
@@ -346,9 +437,25 @@ public sealed unsafe class VulkanDevice : IDisposable
     /// </summary>
     readonly List<ImageView> _viewTable = [default];
     /// <summary>
+    /// Metadata parallel to <see cref="_viewTable"/>: texture index, subresource range, and whether the view is depth.
+    /// </summary>
+    readonly List<ViewMeta> _viewMeta = [default];
+    /// <summary>
     /// The view at an index. Any thread.
     /// </summary>
     public ImageView ViewAt(int index) => _viewTable[index];
+    /// <summary>
+    /// View metadata at <paramref name="index"/> (default for index 0 or cleared views). Any thread.
+    /// </summary>
+    public ViewMeta ViewMetaAt(int index) => (uint)index < (uint)_viewMeta.Count ? _viewMeta[index] : default;
+    /// <summary>
+    /// Whether view <paramref name="index"/> covers a depth/depth-stencil format texture. Any thread.
+    /// </summary>
+    public bool IsDepthView(int index) => (uint)index < (uint)_viewMeta.Count && _viewMeta[index].IsDepth;
+    /// <summary>
+    /// Owning texture index of view <paramref name="index"/> (0 if null or released). Any thread.
+    /// </summary>
+    public int TextureOfView(int index) => (uint)index < (uint)_viewMeta.Count ? _viewMeta[index].TextureIndex : 0;
 
     /// <summary>
     /// Adds a view to the table and returns its index. Any thread.
@@ -358,6 +465,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         lock (_tableGate)
         {
             _viewTable.Add(view);
+            _viewMeta.Add(default);
             return _viewTable.Count - 1;
         }
     }
@@ -388,6 +496,14 @@ public sealed unsafe class VulkanDevice : IDisposable
     /// </summary>
     readonly List<TextureEntry> _textureTable = [default];
     /// <summary>
+    /// Per-subresource layout states parallel to <see cref="_textureTable"/>, guarded by <see cref="_layoutGate"/>.
+    /// </summary>
+    readonly List<TextureLayoutState?> _textureLayouts = [null];
+    /// <summary>
+    /// Guards <see cref="_textureLayouts"/> reads and mutations.
+    /// </summary>
+    readonly object _layoutGate = new();
+    /// <summary>
     /// The textures already passed to <see cref="ReleaseTexture"/> whose deferred release has not run yet (a second release is ignored).
     /// </summary>
     readonly HashSet<int> _releasedTextures = [];
@@ -413,12 +529,229 @@ public sealed unsafe class VulkanDevice : IDisposable
     /// <summary>
     /// Adds a texture to the table and returns its index. Any thread.
     /// </summary>
-    public int AddTexture(Image image, ImageAllocation? allocation, bool owned, TextureDesc desc)
+    public int AddTexture(Image image, ImageAllocation? allocation, bool owned, TextureDesc desc) =>
+        AddTexture(image, allocation, owned, desc, ImageLayout.General);
+
+    /// <summary>
+    /// Adds a texture to the table with an explicit <paramref name="initialLayout"/> and returns its index. Any thread.
+    /// </summary>
+    public int AddTexture(Image image, ImageAllocation? allocation, bool owned, TextureDesc desc, ImageLayout initialLayout)
     {
+        int layers = desc.Kind == TextureKind.Cube ? 6 * Math.Max(desc.Layers, 1) : Math.Max(desc.Layers, 1);
+        var state = new TextureLayoutState(Math.Max(desc.Levels, 1), layers, GlConventions.VkAspect(desc), initialLayout);
         lock (_tableGate)
         {
             _textureTable.Add(new TextureEntry(image, allocation, owned, desc));
+            lock (_layoutGate) _textureLayouts.Add(state);
             return _textureTable.Count - 1;
+        }
+    }
+
+    /// <summary>
+    /// Returns the currently tracked layout of subresource (<paramref name="mip"/>, <paramref name="layer"/>) of <paramref name="textureIndex"/>.
+    /// </summary>
+    public ImageLayout CurrentLayout(int textureIndex, int mip = 0, int layer = 0)
+    {
+        if (textureIndex <= 0) return ImageLayout.Undefined;
+
+        lock (_layoutGate)
+        {
+            if ((uint)textureIndex >= (uint)_textureLayouts.Count || _textureLayouts[textureIndex] is not { } state)
+                return ImageLayout.Undefined;
+
+            return state.Get(mip, layer);
+        }
+    }
+
+    /// <summary>
+    /// Resets the tracked layout of every subresource of <paramref name="textureIndex"/> to <paramref name="layout"/>
+    /// (e.g. after transient aliasing).
+    /// </summary>
+    public void ResetTextureLayout(int textureIndex, ImageLayout layout)
+    {
+        if (textureIndex <= 0) return;
+
+        lock (_layoutGate)
+        {
+            if ((uint)textureIndex >= (uint)_textureLayouts.Count || _textureLayouts[textureIndex] is not { } state) return;
+
+            state.Reset(layout);
+        }
+    }
+
+    /// <summary>
+    /// Appends <see cref="ImageMemoryBarrier2"/> transitions for any subresource in the given range whose tracked layout differs from
+    /// <paramref name="newLayout"/>, updating tracked layouts immediately. Returns true when at least one barrier was appended.
+    /// </summary>
+    public bool PlanTransition(int textureIndex, int baseLevel, int levels, int baseLayer, int layers, ImageLayout newLayout,
+        PipelineStageFlags2 dstStage, AccessFlags2 dstAccess, List<ImageMemoryBarrier2> barriers)
+    {
+        if (textureIndex <= 0) return false;
+
+        Image image = _textureTable[textureIndex].Image;
+        if (image.Handle == 0) return false;
+
+        lock (_layoutGate)
+        {
+            if ((uint)textureIndex >= (uint)_textureLayouts.Count || _textureLayouts[textureIndex] is not { } state)
+                return false;
+
+            int mipCount = levels <= 0 ? state.Mips - baseLevel : Math.Min(levels, state.Mips - baseLevel);
+            int layerCount = layers <= 0 ? state.Layers - baseLayer : Math.Min(layers, state.Layers - baseLayer);
+            if (mipCount <= 0 || layerCount <= 0) return false;
+
+            if (state.Subresources is null)
+            {
+                if (state.Uniform == newLayout) return false;
+
+                var oldLayout = state.Uniform;
+                bool whole = baseLevel == 0 && mipCount == state.Mips && baseLayer == 0 && layerCount == state.Layers;
+                barriers.Add(MakeTransitionBarrier(image, state.Aspect,
+                    whole ? 0 : (uint)baseLevel, whole ? Vk.RemainingMipLevels : (uint)mipCount,
+                    whole ? 0 : (uint)baseLayer, whole ? Vk.RemainingArrayLayers : (uint)layerCount,
+                    oldLayout, newLayout, dstStage, dstAccess));
+                if (whole) state.Uniform = newLayout;
+                else state.SetRange(baseLevel, mipCount, baseLayer, layerCount, newLayout);
+
+                return true;
+            }
+
+            bool added = false;
+            for (int m = baseLevel; m < baseLevel + mipCount; m++)
+            {
+                int l = baseLayer;
+                while (l < baseLayer + layerCount)
+                {
+                    var old = state.Get(m, l);
+                    int runStart = l;
+                    l++;
+                    while (l < baseLayer + layerCount && state.Get(m, l) == old) l++;
+
+                    if (old == newLayout) continue;
+
+                    barriers.Add(MakeTransitionBarrier(image, state.Aspect, (uint)m, 1, (uint)runStart, (uint)(l - runStart),
+                        old, newLayout, dstStage, dstAccess));
+                    added = true;
+                }
+            }
+
+            if (added) state.SetRange(baseLevel, mipCount, baseLayer, layerCount, newLayout);
+            return added;
+        }
+    }
+
+    /// <summary>
+    /// Builds a single <see cref="ImageMemoryBarrier2"/> transitioning from <paramref name="oldLayout"/> to <paramref name="newLayout"/>.
+    /// </summary>
+    static ImageMemoryBarrier2 MakeTransitionBarrier(Image image, ImageAspectFlags aspect, uint baseMip, uint mipCount,
+        uint baseLayer, uint layerCount, ImageLayout oldLayout, ImageLayout newLayout, PipelineStageFlags2 dstStage, AccessFlags2 dstAccess)
+    {
+        var (srcStage, srcAccess) = SourceSyncFor(oldLayout);
+        return new ImageMemoryBarrier2
+        {
+            SType = StructureType.ImageMemoryBarrier2,
+            SrcStageMask = srcStage,
+            SrcAccessMask = srcAccess,
+            DstStageMask = dstStage,
+            DstAccessMask = dstAccess,
+            OldLayout = oldLayout,
+            NewLayout = newLayout,
+            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            Image = image,
+            SubresourceRange = new ImageSubresourceRange(aspect, baseMip, mipCount, baseLayer, layerCount),
+        };
+    }
+
+    /// <summary>
+    /// Returns conservative synchronization2 source stage and access masks covering prior writes in <paramref name="layout"/>.
+    /// </summary>
+    static (PipelineStageFlags2 Stage, AccessFlags2 Access) SourceSyncFor(ImageLayout layout) => layout switch
+    {
+        ImageLayout.Undefined => (PipelineStageFlags2.TopOfPipeBit, AccessFlags2.None),
+        ImageLayout.ColorAttachmentOptimal => (PipelineStageFlags2.ColorAttachmentOutputBit,
+            AccessFlags2.ColorAttachmentReadBit | AccessFlags2.ColorAttachmentWriteBit),
+        ImageLayout.DepthStencilAttachmentOptimal => (PipelineStageFlags2.EarlyFragmentTestsBit | PipelineStageFlags2.LateFragmentTestsBit,
+            AccessFlags2.DepthStencilAttachmentReadBit | AccessFlags2.DepthStencilAttachmentWriteBit),
+        ImageLayout.DepthStencilReadOnlyOptimal => (PipelineStageFlags2.AllCommandsBit, AccessFlags2.None),
+        ImageLayout.ShaderReadOnlyOptimal => (PipelineStageFlags2.AllCommandsBit, AccessFlags2.None),
+        ImageLayout.FragmentShadingRateAttachmentOptimalKhr => (PipelineStageFlags2.FragmentShadingRateAttachmentBitKhr, AccessFlags2.None),
+        ImageLayout.TransferSrcOptimal => (PipelineStageFlags2.TransferBit, AccessFlags2.None),
+        ImageLayout.TransferDstOptimal => (PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit),
+        _ => (PipelineStageFlags2.AllCommandsBit, AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit),
+    };
+
+    /// <summary>
+    /// Tracks a texture's Vulkan layout per subresource without heap allocation until subresources diverge.
+    /// </summary>
+    sealed class TextureLayoutState(int mips, int layers, ImageAspectFlags aspect, ImageLayout uniform)
+    {
+        /// <summary>
+        /// Number of mip levels in the image.
+        /// </summary>
+        public readonly int Mips = mips;
+        /// <summary>
+        /// Number of Vulkan array layers in the image (cubemaps use 6 layers per cube).
+        /// </summary>
+        public readonly int Layers = layers;
+        /// <summary>
+        /// Aspect flags of the image.
+        /// </summary>
+        public readonly ImageAspectFlags Aspect = aspect;
+        /// <summary>
+        /// Uniform layout when <see cref="Subresources"/> is null.
+        /// </summary>
+        public ImageLayout Uniform = uniform;
+        /// <summary>
+        /// Per-subresource layouts (<c>mip * Layers + layer</c>), allocated lazily when subresources hold differing layouts.
+        /// </summary>
+        public ImageLayout[]? Subresources;
+
+        /// <summary>
+        /// Returns the layout of subresource (<paramref name="mip"/>, <paramref name="layer"/>).
+        /// </summary>
+        public ImageLayout Get(int mip, int layer) => Subresources is null ? Uniform : Subresources[mip * Layers + layer];
+
+        /// <summary>
+        /// Resets every subresource to <paramref name="layout"/> and drops any per-subresource array.
+        /// </summary>
+        public void Reset(ImageLayout layout)
+        {
+            Uniform = layout;
+            Subresources = null;
+        }
+
+        /// <summary>
+        /// Sets the subresource box to <paramref name="layout"/>, collapsing back to <see cref="Uniform"/> if all subresources match.
+        /// </summary>
+        public void SetRange(int baseLevel, int mipCount, int baseLayer, int layerCount, ImageLayout layout)
+        {
+            if (Subresources is null)
+            {
+                if (Uniform == layout) return;
+
+                if (baseLevel == 0 && mipCount == Mips && baseLayer == 0 && layerCount == Layers)
+                {
+                    Uniform = layout;
+                    return;
+                }
+
+                Subresources = new ImageLayout[Mips * Layers];
+                Array.Fill(Subresources, Uniform);
+            }
+
+            for (int m = baseLevel; m < baseLevel + mipCount; m++)
+            {
+                int row = m * Layers;
+                for (int l = baseLayer; l < baseLayer + layerCount; l++) Subresources[row + l] = layout;
+            }
+
+            var first = Subresources[0];
+            for (int i = 1; i < Subresources.Length; i++)
+                if (Subresources[i] != first) return;
+
+            Uniform = first;
+            Subresources = null;
         }
     }
 
@@ -453,10 +786,12 @@ public sealed unsafe class VulkanDevice : IDisposable
                         _viewCache.TryRemove(_viewKeys[v], out _);
                         _viewKeys.Remove(v);
                         _viewTable[v] = default;
+                        _viewMeta[v] = default;
                     }
                 }
 
                 _textureTable[index] = default;
+                lock (_layoutGate) _textureLayouts[index] = null;
                 _releasedTextures.Remove(index);
             }
 
@@ -506,6 +841,8 @@ public sealed unsafe class VulkanDevice : IDisposable
             };
             VulkanException.Check(Vk.CreateImageView(Device, &info, null, out var view), "vkCreateImageView");
             _viewTable.Add(view);
+            bool isDepthRead = GlConventions.IsDepthFormat(texture.Desc.Format) && texture.Desc.Use.HasFlag(TextureUse.DepthTarget);
+            _viewMeta.Add(new ViewMeta(texture.Index, baseLevel, levels, baseLayer, layers, isDepthRead));
             index = _viewTable.Count - 1;
             _viewCache[key] = index;
             _viewKeys[index] = key;
@@ -1611,6 +1948,10 @@ public sealed unsafe class VulkanDevice : IDisposable
         {
             SType = StructureType.PhysicalDevicePageableDeviceLocalMemoryFeaturesExt,
         };
+        var unified = new PhysicalDeviceUnifiedImageLayoutsFeaturesKHR
+        {
+            SType = StructureType.PhysicalDeviceUnifiedImageLayoutsFeaturesKhr,
+        };
         var upscaler = UpscalerFeatures.For(AsksFsr4Features ? have : []);
 
         bool extEds2 = have.Contains("VK_EXT_extended_dynamic_state2");
@@ -1622,6 +1963,7 @@ public sealed unsafe class VulkanDevice : IDisposable
             && have.Contains("VK_KHR_deferred_host_operations");
         bool extRay = _options.RayTracing && OffersRayQuery;
         bool extVrs = have.Contains("VK_KHR_fragment_shading_rate");
+        bool extUnified = LayoutMode == VulkanLayoutMode.Unified && have.Contains("VK_KHR_unified_image_layouts");
 
         // VK_NV_low_latency2 (Reflex, which DLSS frame generation asks for) requires present ids, which Streamline's list leaves out (validation,
         // 2026-11-08).
@@ -1654,6 +1996,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         Link(ref v13, true);
         Link(ref v12, true);
         Link(ref v11, true);
+        Link(ref unified, extUnified);
         Link(ref eds2, extEds2);
         Link(ref eds3, extEds3);
         Link(ref vid, extVid);
@@ -1688,9 +2031,18 @@ public sealed unsafe class VulkanDevice : IDisposable
         EnableExtensionFeatures(ref eds2, ref eds3, ref vid, ref bary, ref accel, ref rayQuery, ref vrs, extVrs);
         EnableFaultFeatures(ref fault, ref binding, extFault, extBinding);
         EnableMemoryFeatures(ref priority, ref pageable, extPriority, extPageable);
+        HasUnifiedImageLayouts = extUnified && unified.UnifiedImageLayouts;
+        if (LayoutMode == VulkanLayoutMode.Unified && !HasUnifiedImageLayouts) LayoutMode = VulkanLayoutMode.General;
+        unified = new PhysicalDeviceUnifiedImageLayoutsFeaturesKHR
+        {
+            SType = StructureType.PhysicalDeviceUnifiedImageLayoutsFeaturesKhr,
+            PNext = unified.PNext,
+            UnifiedImageLayouts = HasUnifiedImageLayouts,
+        };
         upscaler.Enable(EnablesFsr4Features, HasFsr4FrameGenerationFeatures);
         f2.Features = EnabledCoreFeatures(in core);
         var names = DeviceExtensionNames(have, extEds2, extEds3, extVid, extPush, extBary, extVrs, extPresentId);
+        if (HasUnifiedImageLayouts) names.Add("VK_KHR_unified_image_layouts");
         if (HasDeviceFault) names.Add("VK_EXT_device_fault");
         if (HasAddressBindingReport) names.Add("VK_EXT_device_address_binding_report");
         if (HasMemoryPriority) names.Add("VK_EXT_memory_priority");

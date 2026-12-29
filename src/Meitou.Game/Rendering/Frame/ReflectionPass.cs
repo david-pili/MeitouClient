@@ -52,6 +52,11 @@ public sealed class ReflectionPass : IDisposable
     public const int DefaultSamples = 4;
 
     /// <summary>
+    /// Opt-out diagnostic toggle for folding the reflection MSAA resolve into <c>EndRendering</c> (<c>0</c> = legacy resolve pass).
+    /// </summary>
+    static readonly bool FoldResolve = Environment.GetEnvironmentVariable("MEITOU_FOLD_REFLECT_RESOLVE") != "0";
+
+    /// <summary>
     /// Samples per texel of the reflection in use (1 = off; a change rebuilds the targets). Default <see cref="DefaultSamples"/>;
     /// <c>--reflection-samples</c>.
     /// </summary>
@@ -693,8 +698,16 @@ public sealed class ReflectionPass : IDisposable
 
         // Wave 4 (docs/renderer-native.md 6): the guests' segments are secondaries, recorded on the job threads when the pass ends.
         bool secondaries = Gpu.RecordsSecondaries;
+        bool foldResolve = FoldResolve && _msColour is not null && _colour is not null;
+        var colourTarget = target.Colour with
+        {
+            Load = LoadOp.Clear,
+            Clear = new ClearColour(light.FogColour.X, light.FogColour.Y, light.FogColour.Z, 1),
+            ResolveView = foldResolve ? _colour!.Attachment() : default,
+            Discard = foldResolve,
+        };
         cmd.BeginRendering(new RenderingDesc(
-            target.Colour with { Load = LoadOp.Clear, Clear = new ClearColour(light.FogColour.X, light.FogColour.Y, light.FogColour.Z, 1) },
+            colourTarget,
             target.Depth with { Load = LoadOp.Clear, DepthClear = DepthConvention.Clear },
             target.Width, target.Height), secondaries);
 
@@ -747,7 +760,7 @@ public sealed class ReflectionPass : IDisposable
 
         if (Gpu is GpuContext parallelGpu && parallelGpu.Frame.Parallel.Open) parallelGpu.Frame.Parallel.End();
         cmd.EndRendering();
-        if (_msColour is not null)
+        if (_msColour is not null && !FoldResolve)
         {
             // The multisampled colour into the texture the water samples (a resolve, as the framebuffer blit was), between full barriers.
             cmd.Order();

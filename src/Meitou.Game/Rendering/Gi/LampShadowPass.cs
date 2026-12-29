@@ -242,15 +242,15 @@ sealed unsafe class LampShadowPass : IDisposable
     {
         var (cells, index, data) = lamps.Current;
         var images = stackalloc DescriptorImageInfo[6];
-        images[0] = Image(depth);
-        images[1] = Image(surface);
-        images[2] = Image(cells);
-        images[3] = Image(index);
-        images[4] = Image(data);
-        images[5] = Image(lamps.TilesTexture);
-        var storage = StorageImage(lost);
-        var storageTotal = StorageImage(total);
-        var storageTotal1 = StorageImage(total1);
+        images[0] = Image(cmd, depth);
+        images[1] = Image(cmd, surface);
+        images[2] = Image(cmd, cells);
+        images[3] = Image(cmd, index);
+        images[4] = Image(cmd, data);
+        images[5] = Image(cmd, lamps.TilesTexture);
+        var storage = StorageImage(cmd, lost);
+        var storageTotal = StorageImage(cmd, total);
+        var storageTotal1 = StorageImage(cmd, total1);
         var top = scene.Top!.Handle;
         var asWrite = AccelerationWrite(&top);
         var records = new DescriptorBufferInfo(_ctx.Device.BufferAt(scene.Records.Buffer.Index), scene.Records.Offset, scene.Records.Size);
@@ -274,11 +274,11 @@ sealed unsafe class LampShadowPass : IDisposable
             writes[10] = Sampled(11, &images[5]);
             writes[11] = Buffer(12, DescriptorType.StorageBuffer, &listed);
             // The light kernel's second sum (binding 10, the characters' lamps' specular).
-            var storagePlain = plain is { } second ? StorageImage(second) : default;
+            var storagePlain = plain is { } second ? StorageImage(cmd, second) : default;
             int count = Bindings;
             if (plain is not null) writes[count++] = Storage(10, &storagePlain);
             // The half-size kernels' own rays (binding 13).
-            var storageExact = exact is { } own ? StorageImage(own) : default;
+            var storageExact = exact is { } own ? StorageImage(cmd, own) : default;
             if (exact is not null) writes[count++] = Storage(13, &storageExact);
             cmd.PushDescriptors(to, 0, new ReadOnlySpan<WriteDescriptorSet>(writes, count), GpuBindPoint.Compute);
             return;
@@ -288,27 +288,35 @@ sealed unsafe class LampShadowPass : IDisposable
     }
 
     /// <summary>
-    /// Clears the first <paramref name="layers"/> (0: all) layers of <paramref name="target"/> (in the general layout) to
+    /// Clears the first <paramref name="layers"/> (0: all) layers of <paramref name="target"/> to
     /// <paramref name="red"/>, <paramref name="green"/>, 0 and <paramref name="alpha"/>.
     /// </summary>
     void Clear(CommandList cmd, GpuTexture target, float red, float green = 0, float alpha = 0, int layers = 0)
     {
         int total = Math.Max(target.Desc.Layers, 1);
-        uint count = (uint)(layers > 0 ? Math.Min(layers, total) : total);
+        int count = layers > 0 ? Math.Min(layers, total) : total;
         var clear = new ClearColorValue(red, green, 0f, alpha);
-        var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, count);
-        _ctx.Device.Vk.CmdClearColorImage(cmd.Handle, _ctx.Device.NativeImage(target), ImageLayout.General, &clear, 1, &range);
+        cmd.ClearColorImage(target, in clear, baseLevel: 0, levels: 1, baseLayer: 0, layers: count);
     }
 
     /// <summary>
-    /// <paramref name="t"/> sampled through <see cref="_sampler"/>.
+    /// <paramref name="t"/> sampled through <see cref="_sampler"/> in its active read layout.
     /// </summary>
-    DescriptorImageInfo Image(GpuTexture t) => new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(t.View().Index), ImageLayout.General);
+    DescriptorImageInfo Image(CommandList cmd, GpuTexture t)
+    {
+        cmd.TransitionToRead(t);
+        return new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(t.View().Index), _ctx.Device.ReadLayout(t.Desc));
+    }
 
     /// <summary>
     /// <paramref name="t"/> as a storage image in the general layout.
     /// </summary>
-    DescriptorImageInfo StorageImage(GpuTexture t) => new(default, _ctx.Device.ViewAt(t.View().Index), ImageLayout.General);
+    DescriptorImageInfo StorageImage(CommandList cmd, GpuTexture t)
+    {
+        cmd.TransitionLayout(t, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        return new(default, _ctx.Device.ViewAt(t.View().Index), ImageLayout.General);
+    }
 
     /// <summary>
     /// The acceleration structure write for the top level at <paramref name="top"/>.
@@ -444,11 +452,11 @@ sealed unsafe class LampShadowPass : IDisposable
     {
         var (_, _, data) = lamps.Current;
         var images = stackalloc DescriptorImageInfo[4];
-        images[0] = Image(depth);
-        images[1] = Image(surface);
-        images[2] = Image(data);
-        images[3] = Image(lamps.TilesTexture);
-        var storage = StorageImage(target);
+        images[0] = Image(cmd, depth);
+        images[1] = Image(cmd, surface);
+        images[2] = Image(cmd, data);
+        images[3] = Image(cmd, lamps.TilesTexture);
+        var storage = StorageImage(cmd, target);
         var top = scene.Top!.Handle;
         var asWrite = AccelerationWrite(&top);
         var records = new DescriptorBufferInfo(_ctx.Device.BufferAt(scene.Records.Buffer.Index), scene.Records.Offset, scene.Records.Size);

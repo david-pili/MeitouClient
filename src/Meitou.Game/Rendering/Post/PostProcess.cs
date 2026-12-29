@@ -58,7 +58,7 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
     /// </summary>
     public PassTargets SceneTargets { get; private set; } = null!;
     /// <inheritdoc/>
-    PassTargets IWorldPostChain.SceneTargetsForParticles => SceneTargets;
+    PassTargets IWorldPostChain.SceneTargetsForParticles => SceneTargets with { Depth = SceneTargets.Depth with { ReadOnly = true } };
     /// <summary>
     /// The scene's depth (reversed-Z, <see cref="DepthConvention"/>; valid after <see cref="Begin"/>).
     /// </summary>
@@ -2338,6 +2338,7 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
 
         // Tested against the scene's depth as the particles' colour is, so a fire behind a wall does not mark the wall.
         var targets = PassTargets.Of(target.Texture, _sceneDepth!.Texture);
+        targets = targets with { Depth = targets.Depth with { ReadOnly = true } };
         if (clear) targets = targets with { Colour = targets.Colour with { Load = LoadOp.Clear, Clear = default } };
         var cmd = Gpu.BeginNative("particle coverage");
         cmd.BeginRendering(targets.Rendering);

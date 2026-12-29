@@ -715,7 +715,6 @@ public sealed unsafe partial class ShadowPass : IDisposable
         // The debug view is Vulkan-only so far (its raw depth copy has no seam call yet).
         if (Gpu is not GpuContext vk) return;
 
-        var source = vk.Device.NativeImage(scene);
         var cmd = vk.BeginNative("shadow debug depth copy");
         bool sized = _sceneDepth is not null && width == _sceneDepth.Desc.Width && height == _sceneDepth.Desc.Height;
         if (!sized || _sceneDepth!.Desc.Format != scene.Desc.Format)
@@ -729,14 +728,7 @@ public sealed unsafe partial class ShadowPass : IDisposable
             _sceneDepthSampled = Sampled(_sceneDepth, TextureMinFilter.Nearest, TextureMagFilter.Nearest, TextureWrapMode.Repeat);
         }
 
-        var region = new ImageCopy
-        {
-            SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.DepthBit, 0, 0, 1),
-            DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.DepthBit, 0, 0, 1),
-            Extent = new Extent3D((uint)width, (uint)height, 1),
-        };
-        vk.Device.Vk.CmdCopyImage(((CommandList)cmd).Handle, source, ImageLayout.General, vk.Device.NativeImage(_sceneDepth), ImageLayout.General, 1,
-            &region);
+        ((CommandList)cmd).CopyTexture(scene, _sceneDepth!);
         vk.EndNative(cmd);
     }
 

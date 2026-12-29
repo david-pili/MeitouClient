@@ -88,9 +88,19 @@ internal sealed class TransientSlot
 
     /// <summary>
     /// Set when <see cref="AliasedWithOther"/> drops to false so the slot still receives one final
-    /// <c>UNDEFINED -> GENERAL</c> transition the next time its phase runs.
+    /// aliasing transition the next time its phase runs.
     /// </summary>
     public bool NeedsAcquireBarrier;
+
+    /// <summary>
+    /// Index of the owning <see cref="GpuTexture"/> in <see cref="VulkanDevice"/> so aliasing resets its tracked layout.
+    /// </summary>
+    public int TextureIndex;
+
+    /// <summary>
+    /// Layout entered after each aliasing transition (<c>ReadLayout</c> for sampled images, or attachment layout / <c>General</c>).
+    /// </summary>
+    public ImageLayout InitialLayout = ImageLayout.General;
 }
 
 /// <summary>
@@ -148,7 +158,7 @@ internal sealed unsafe class TransientImagePool : IDisposable
     /// <summary>
     /// Reusable scratch list for <see cref="BeginPhase"/> to avoid per-phase heap allocations (render thread only).
     /// </summary>
-    readonly List<(Image Image, ImageAspectFlags Aspect)> _phaseBarriers = [];
+    readonly List<(Image Image, ImageAspectFlags Aspect, ImageLayout Layout, int TextureIndex)> _phaseBarriers = [];
 
     /// <summary>
     /// Whether aliasing is enabled (false when <c>MEITOU_NO_ALIAS=1</c>).
@@ -427,24 +437,30 @@ internal sealed unsafe class TransientImagePool : IDisposable
                 if (!s.AliasedWithOther && !s.NeedsAcquireBarrier) continue;
 
                 s.NeedsAcquireBarrier = false;
-                _phaseBarriers.Add((s.Image.Image, s.Aspect));
+                _phaseBarriers.Add((s.Image.Image, s.Aspect, s.InitialLayout, s.TextureIndex));
             }
         }
 
         if (_phaseBarriers.Count == 0) return;
 
         EmitAliasingBarriers(cb, _phaseBarriers);
+        foreach (var b in _phaseBarriers)
+        {
+            if (b.TextureIndex > 0) _dev.ResetTextureLayout(b.TextureIndex, b.Layout);
+        }
     }
 
     /// <summary>
-    /// Emits a single <c>UNDEFINED -> GENERAL</c> aliasing barrier for a newly created aliased image on the frame's
+    /// Emits a single <c>UNDEFINED -> initialLayout</c> aliasing barrier for a newly created aliased image on the frame's
     /// command buffer so prior writes in the same frame to the same physical bytes are ordered before it.
     /// </summary>
-    public void RecordAcquireBarrier(CommandBuffer cb, Image image, ImageAspectFlags aspect)
+    public void RecordAcquireBarrier(CommandBuffer cb, Image image, ImageAspectFlags aspect, ImageLayout initialLayout = ImageLayout.General,
+        int textureIndex = 0)
     {
-        var barrier = MakeBarrier(image, aspect);
+        var barrier = MakeBarrier(image, aspect, initialLayout);
         var dep = new DependencyInfo { SType = StructureType.DependencyInfo, ImageMemoryBarrierCount = 1, PImageMemoryBarriers = &barrier };
         _vk.CmdPipelineBarrier2(cb, &dep);
+        if (textureIndex > 0) _dev.ResetTextureLayout(textureIndex, initialLayout);
     }
 
     /// <summary>
@@ -722,13 +738,13 @@ internal sealed unsafe class TransientImagePool : IDisposable
 
     /// <summary>
     /// Emits a single batched <c>vkCmdPipelineBarrier2</c> transitioning all <paramref name="targets"/> from
-    /// <c>UNDEFINED</c> to <c>GENERAL</c> with a full memory dependency.
+    /// <c>UNDEFINED</c> to their initial layout with a full memory dependency.
     /// </summary>
-    void EmitAliasingBarriers(CommandBuffer cb, List<(Image Image, ImageAspectFlags Aspect)> targets)
+    void EmitAliasingBarriers(CommandBuffer cb, List<(Image Image, ImageAspectFlags Aspect, ImageLayout Layout, int TextureIndex)> targets)
     {
         int n = targets.Count;
         var barriers = n <= 32 ? stackalloc ImageMemoryBarrier2[n] : new ImageMemoryBarrier2[n];
-        for (int i = 0; i < n; i++) barriers[i] = MakeBarrier(targets[i].Image, targets[i].Aspect);
+        for (int i = 0; i < n; i++) barriers[i] = MakeBarrier(targets[i].Image, targets[i].Aspect, targets[i].Layout);
 
         fixed (ImageMemoryBarrier2* p = barriers)
         {
@@ -744,9 +760,9 @@ internal sealed unsafe class TransientImagePool : IDisposable
 
     /// <summary>
     /// Builds an <see cref="ImageMemoryBarrier2"/> transitioning <paramref name="image"/> from <c>UNDEFINED</c> to
-    /// <c>GENERAL</c> after all prior writes in the command stream.
+    /// <paramref name="newLayout"/> after all prior writes in the command stream.
     /// </summary>
-    static ImageMemoryBarrier2 MakeBarrier(Image image, ImageAspectFlags aspect) => new()
+    static ImageMemoryBarrier2 MakeBarrier(Image image, ImageAspectFlags aspect, ImageLayout newLayout) => new()
     {
         SType = StructureType.ImageMemoryBarrier2,
         SrcStageMask = PipelineStageFlags2.AllCommandsBit,
@@ -754,7 +770,7 @@ internal sealed unsafe class TransientImagePool : IDisposable
         DstStageMask = PipelineStageFlags2.AllCommandsBit,
         DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
         OldLayout = ImageLayout.Undefined,
-        NewLayout = ImageLayout.General,
+        NewLayout = newLayout,
         SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
         DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
         Image = image,

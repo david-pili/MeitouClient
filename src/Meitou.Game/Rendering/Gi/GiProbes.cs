@@ -477,8 +477,7 @@ internal sealed unsafe class GiProbes : IDisposable
         var cmd = _ctx.Frame.PreFrame;
         var atlas = cmd.CreateTexture(new TextureDesc(format, Columns * side, rows * side, Use: use, Name: name));
         var clear = new ClearColorValue(0f, 0f, 0f, 0f);
-        var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
-        _ctx.Device.Vk.CmdClearColorImage(cmd.Handle, _ctx.Device.NativeImage(atlas), ImageLayout.General, &clear, 1, &range);
+        cmd.ClearColorImage(atlas, in clear, baseLevel: 0, levels: 1, baseLayer: 0, layers: 1);
 
         return atlas;
     }
@@ -758,7 +757,7 @@ internal sealed unsafe class GiProbes : IDisposable
         constants = _lastConstants;
         if (!_updated) return false;
 
-        HitImages(images, GroundTexture(_ctx.Globals), _lastLamps);
+        HitImages(null, images, GroundTexture(_ctx.Globals), _lastLamps);
         return true;
     }
 
@@ -919,8 +918,12 @@ internal sealed unsafe class GiProbes : IDisposable
         var stateInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_state!.Handle.Index), 0, _state.Size);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(block.Handle.Index), block.Offset, (ulong)sizeof(Constants));
         var images = stackalloc DescriptorImageInfo[2];
+        cmd.TransitionLayout(_irradiance!, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionToRead(bases);
         images[0] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_irradiance!.View().Index), ImageLayout.General);
-        images[1] = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(bases.View().Index), ImageLayout.General);
+        images[1] = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(bases.View().Index),
+            _ctx.Device.ReadLayout(bases.Desc));
         var writes = stackalloc WriteDescriptorSet[4];
         writes[0] = Buffer(0, DescriptorType.StorageBuffer, &stateInfo);
         writes[1] = Buffer(1, DescriptorType.UniformBuffer, &uniform);
@@ -946,7 +949,7 @@ internal sealed unsafe class GiProbes : IDisposable
         var rayInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_rays!.Handle.Index), 0, _rays.Size);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(block.Handle.Index), block.Offset, (ulong)sizeof(Constants));
         var images = stackalloc DescriptorImageInfo[11];
-        HitImages(images, ground, lamps);
+        HitImages(cmd, images, ground, lamps);
         for (int i = 0; i < _traceImages.Length; i++) _traceImages[i] = images[i];
         (_traceConstants, _traceFrame) = (uniform, _ctx.Frame.Number);
         var stateInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_state!.Handle.Index), 0, _state.Size);
@@ -980,32 +983,33 @@ internal sealed unsafe class GiProbes : IDisposable
     /// The samplers a hit shader reads, its bindings 4 to 12, then the cloud maps for bindings 15 and 16 (a trace's or <see cref="GiCache"/>'s);
     /// sets <see cref="TileImage"/>.
     /// </summary>
-    void HitImages(DescriptorImageInfo* images, SampledTexture ground, WorldLamps? lamps)
+    void HitImages(CommandList? cmd, DescriptorImageInfo* images, SampledTexture ground, WorldLamps? lamps)
     {
         var g = _ctx.Globals;
-        images[0] = SampledImage(_linear, _irradiance!);
-        images[1] = SampledImage(_linear, _distance!);
-        images[2] = SampledImage(_nearest, _bases![_slot]);
-        images[3] = Image(g, "uAtmoIrradiance", cube: true);
-        images[4] = Image(g, "uAtmoAmbientMap", cube: false);
+        images[0] = SampledImage(_linear, _irradiance!, cmd);
+        images[1] = SampledImage(_linear, _distance!, cmd);
+        images[2] = SampledImage(_nearest, _bases![_slot], cmd);
+        images[3] = Image(g, "uAtmoIrradiance", cube: true, cmd);
+        images[4] = Image(g, "uAtmoAmbientMap", cube: false, cmd);
+        if (!ground.IsNull) cmd?.TransitionViewToRead(ground.View);
         images[5] = ground.IsNull ? images[2] : new DescriptorImageInfo(_ctx.Device.SamplerAt(ground.Sampler.Index),
-            _ctx.Device.ViewAt(ground.View.Index), ImageLayout.General);
+            _ctx.Device.ViewAt(ground.View.Index), _ctx.Device.ReadLayout(_ctx.Device.IsDepthView(ground.View.Index)));
 
         // The lamps' textures (a stand-in while there are none: the shader reads them only when LightGrid.w is set).
         if (lamps is not null)
         {
             var (lampCells, lampIndex, lampData) = lamps.Current;
-            images[6] = SampledImage(lamps.NearestSampler, lampCells);
-            images[7] = SampledImage(lamps.NearestSampler, lampIndex);
-            images[8] = SampledImage(lamps.NearestSampler, lampData);
+            images[6] = SampledImage(lamps.NearestSampler, lampCells, cmd);
+            images[7] = SampledImage(lamps.NearestSampler, lampIndex, cmd);
+            images[8] = SampledImage(lamps.NearestSampler, lampData, cmd);
         }
         else images[6] = images[7] = images[8] = images[2];
 
-        TileImage = lamps is null ? images[2] : SampledImage(lamps.NearestSampler, lamps.TilesTexture);
+        TileImage = lamps is null ? images[2] : SampledImage(lamps.NearestSampler, lamps.TilesTexture, cmd);
         if (!CloudShadows) return;
 
-        images[9] = Image(g, "uAtmoClouds", cube: false);
-        images[10] = Image(g, "uAtmoCloudsTile", cube: false);
+        images[9] = Image(g, "uAtmoClouds", cube: false, cmd);
+        images[10] = Image(g, "uAtmoCloudsTile", cube: false, cmd);
     }
 
     /// <summary>
@@ -1018,9 +1022,15 @@ internal sealed unsafe class GiProbes : IDisposable
         var listInfo = new DescriptorBufferInfo(_lists![_slot].Buffer, 0, (ulong)Math.Max(listed, 1) * 4);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(block.Handle.Index), block.Offset, (ulong)sizeof(Constants));
         var images = stackalloc DescriptorImageInfo[3];
+        cmd.TransitionLayout(_irradiance!, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionLayout(_distance!, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionToRead(bases);
         images[0] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_irradiance!.View().Index), ImageLayout.General);
         images[1] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_distance!.View().Index), ImageLayout.General);
-        images[2] = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(bases.View().Index), ImageLayout.General);
+        images[2] = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(bases.View().Index),
+            _ctx.Device.ReadLayout(bases.Desc));
         var writes = stackalloc WriteDescriptorSet[7];
         writes[0] = Buffer(0, DescriptorType.StorageBuffer, &rayInfo);
         writes[1] = Buffer(1, DescriptorType.StorageBuffer, &stateInfo);
@@ -1081,6 +1091,8 @@ internal sealed unsafe class GiProbes : IDisposable
     {
         var stateInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_state!.Handle.Index), 0, _state.Size);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(block.Handle.Index), block.Offset, (ulong)sizeof(Constants));
+        cmd.TransitionLayout(slotBases, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var image = new DescriptorImageInfo(default, _ctx.Device.ViewAt(slotBases.View().Index), ImageLayout.General);
         var offsetInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_offsets!.Handle.Index), 0, _offsets.Size);
         var writes = stackalloc WriteDescriptorSet[4];
@@ -1106,7 +1118,9 @@ internal sealed unsafe class GiProbes : IDisposable
         var rayInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_rays!.Handle.Index), 0, _rays.Size);
         var stateInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_state!.Handle.Index), 0, _state.Size);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(block.Handle.Index), block.Offset, (ulong)sizeof(Constants));
-        var image = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(slotBases.View().Index), ImageLayout.General);
+        cmd.TransitionToRead(slotBases);
+        var image = new DescriptorImageInfo(_ctx.Device.SamplerAt(_nearest.Index), _ctx.Device.ViewAt(slotBases.View().Index),
+            _ctx.Device.ReadLayout(slotBases.Desc));
         var listInfo = new DescriptorBufferInfo(_lists![_slot].Buffer, 0, (ulong)listed * 4);
         var offsetInfo = new DescriptorBufferInfo(_ctx.Device.BufferAt(_offsets!.Handle.Index), 0, _offsets.Size);
         var writes = stackalloc WriteDescriptorSet[6];
@@ -1202,11 +1216,16 @@ internal sealed unsafe class GiProbes : IDisposable
         var asWrite = AccelerationWrite(&top);
         var records = new DescriptorBufferInfo(_ctx.Device.BufferAt(scene.Records.Buffer.Index), scene.Records.Offset, scene.Records.Size);
         var constants = _traceConstants;
+        cmd.TransitionLayout(frame.Hit, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionToRead(_irradiance!);
+        cmd.TransitionToRead(_distance!);
+        cmd.TransitionToRead(_bases![_slot]);
         var hit = new DescriptorImageInfo(default, _ctx.Device.ViewAt(frame.Hit.View().Index), ImageLayout.General);
         var images = stackalloc DescriptorImageInfo[11];
         for (int i = 0; i < _traceImages.Length; i++) images[i] = _traceImages[i];
-        images[9] = SampledImage(_nearest, frame.Surface);
-        images[10] = SampledImage(_nearest, frame.Depth);
+        images[9] = SampledImage(_nearest, frame.Surface, cmd);
+        images[10] = SampledImage(_nearest, frame.Depth, cmd);
         var tiles = TileImage;
 
         var writes = stackalloc WriteDescriptorSet[17];
@@ -1371,11 +1390,16 @@ internal sealed unsafe class GiProbes : IDisposable
         var asWrite = AccelerationWrite(&top);
         var records = new DescriptorBufferInfo(_ctx.Device.BufferAt(scene.Records.Buffer.Index), scene.Records.Offset, scene.Records.Size);
         var constants = _traceConstants;
+        cmd.TransitionLayout(frame.Hit, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        cmd.TransitionToRead(_irradiance!);
+        cmd.TransitionToRead(_distance!);
+        cmd.TransitionToRead(_bases![_slot]);
         var hit = new DescriptorImageInfo(default, _ctx.Device.ViewAt(frame.Hit.View().Index), ImageLayout.General);
         var images = stackalloc DescriptorImageInfo[11];
         for (int i = 0; i < _traceImages.Length; i++) images[i] = _traceImages[i];
-        images[9] = SampledImage(_nearest, frame.Surface);
-        images[10] = SampledImage(_nearest, frame.Depth);
+        images[9] = SampledImage(_nearest, frame.Surface, cmd);
+        images[10] = SampledImage(_nearest, frame.Depth, cmd);
         var tiles = TileImage;
 
         var writes = stackalloc WriteDescriptorSet[17];
@@ -1488,22 +1512,32 @@ internal sealed unsafe class GiProbes : IDisposable
     };
 
     /// <summary>
-    /// <paramref name="texture"/> read through <paramref name="sampler"/>, in the general layout.
+    /// <paramref name="texture"/> read through <paramref name="sampler"/> in its active read layout.
     /// </summary>
-    DescriptorImageInfo SampledImage(GpuSampler sampler, GpuTexture texture) =>
-        new(_ctx.Device.SamplerAt(sampler.Index), _ctx.Device.ViewAt(texture.View().Index), ImageLayout.General);
+    DescriptorImageInfo SampledImage(GpuSampler sampler, GpuTexture texture, CommandList? cmd = null)
+    {
+        cmd?.TransitionToRead(texture);
+        return new(_ctx.Device.SamplerAt(sampler.Index), _ctx.Device.ViewAt(texture.View().Index),
+            _ctx.Device.ReadLayout(texture.Desc));
+    }
 
     /// <summary>
     /// The image global <paramref name="name"/> with its sampler; a stand-in when it is not published yet.
     /// </summary>
-    DescriptorImageInfo Image(FrameGlobals g, string name, bool cube)
+    DescriptorImageInfo Image(FrameGlobals g, string name, bool cube, CommandList? cmd = null)
     {
         var t = g.Texture(name)?.Invoke() ?? default;
         if (!t.IsNull)
-            return new DescriptorImageInfo(_ctx.Device.SamplerAt(t.Sampler.Index), _ctx.Device.ViewAt(t.View.Index), ImageLayout.General);
+        {
+            cmd?.TransitionViewToRead(t.View);
+            return new DescriptorImageInfo(_ctx.Device.SamplerAt(t.Sampler.Index), _ctx.Device.ViewAt(t.View.Index),
+                _ctx.Device.ReadLayout(_ctx.Device.IsDepthView(t.View.Index)));
+        }
+
         // Not published yet (the game sky off): a stand-in the shader never reads (uAtmoMaps says the map is absent).
         var standIn = _ctx.Dummy(FrameGlobals.Sampler2D(name, cube));
-        return new DescriptorImageInfo(_ctx.Device.SamplerAt(standIn.Sampler.Index), _ctx.Device.ViewAt(standIn.View.Index), ImageLayout.General);
+        return new DescriptorImageInfo(_ctx.Device.SamplerAt(standIn.Sampler.Index), _ctx.Device.ViewAt(standIn.View.Index),
+            _ctx.Device.ReadLayout(_ctx.Device.IsDepthView(standIn.View.Index)));
     }
 
     /// <summary>

@@ -541,7 +541,8 @@ public sealed unsafe class BindlessTable : IDisposable, IGpuBindlessTable
             for (int i = 0; i < count; i++)
             {
                 var (kind, index, t) = _writes[i];
-                pi[i] = new DescriptorImageInfo(_device.SamplerAt(t.Sampler.Index), _device.ViewAt(t.View.Index), ImageLayout.General);
+                var layout = _device.ReadLayout(_device.IsDepthView(t.View.Index));
+                pi[i] = new DescriptorImageInfo(_device.SamplerAt(t.Sampler.Index), _device.ViewAt(t.View.Index), layout);
                 pw[i] = new WriteDescriptorSet
                 {
                     SType = StructureType.WriteDescriptorSet,

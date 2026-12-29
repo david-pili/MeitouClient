@@ -27,6 +27,11 @@ public sealed unsafe class Uploader : IGpuUploads
     readonly HashSet<ulong> _touched = [];
 
     /// <summary>
+    /// Reusable barrier scratch list for upload destination layout transitions.
+    /// </summary>
+    readonly List<ImageMemoryBarrier2> _barriers = [];
+
+    /// <summary>
     /// The uploads of the context.
     /// </summary>
     internal Uploader(GpuContext ctx) => this._ctx = ctx;
@@ -115,7 +120,16 @@ public sealed unsafe class Uploader : IGpuUploads
         };
         var cmd = Cmd;
         OrderIfTouched(cmd, TextureKey(target, level, layer));
-        _ctx.Device.Vk.CmdCopyBufferToImage(cmd, _ctx.Device.BufferAt(staging.Handle.Index), _ctx.Device.NativeImage(target), ImageLayout.General, 1,
+        var dstLayout = _ctx.Device.TransferDstLayout;
+        if (_ctx.Device.OptimalLayouts)
+        {
+            _ctx.Device.PlanTransition(target.Index, level, 1, layer, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_ctx.Device.Vk, cmd, _barriers);
+            _ctx.RecordTouched(_ctx.Frame.PreFrame, target, level, 1, layer, 1);
+        }
+
+        _ctx.Device.Vk.CmdCopyBufferToImage(cmd, _ctx.Device.BufferAt(staging.Handle.Index), _ctx.Device.NativeImage(target), dstLayout, 1,
             &copy);
         _ctx.Frame.Stats.UploadBytes += data.Length;
         if (SpikeLog.Enabled) SpikeLog.Note("upload " + target.Desc.Name + (level > 0 ? " mip" : ""), data.Length);
@@ -216,6 +230,16 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
     readonly List<Core.BufferAllocation> _staging = [];
 
     /// <summary>
+    /// Sampled subresources written in this batch, restored to read layout on <see cref="Dispose"/>.
+    /// </summary>
+    readonly HashSet<TouchedSubresource> _batchTouched = [];
+
+    /// <summary>
+    /// Reusable barrier scratch list for batch upload transitions.
+    /// </summary>
+    readonly List<ImageMemoryBarrier2> _barriers = [];
+
+    /// <summary>
     /// A batch into the open frame's upload buffer, or, without an open frame, into a new one-shot command buffer.
     /// </summary>
     internal UploadBatch(GpuContext ctx)
@@ -245,10 +269,24 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
     {
         if (data.IsEmpty) return;
 
+        if (target.Desc.Use.HasFlag(TextureUse.Sampled))
+        {
+            bool isDepth = target.Desc.IsDepth && target.Desc.Use.HasFlag(TextureUse.DepthTarget);
+            _batchTouched.Add(new TouchedSubresource(target.Index, level, 1, layer, 1, isDepth));
+        }
+
         if (!_immediate)
         {
             _ctx.Uploads.Write(target, level, layer, region, data);
             return;
+        }
+
+        var dstLayout = _ctx.Device.TransferDstLayout;
+        if (_ctx.Device.OptimalLayouts)
+        {
+            _ctx.Device.PlanTransition(target.Index, level, 1, layer, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_ctx.Device.Vk, Commands.Handle, _barriers);
         }
 
         var (buffer, offset) = Stage(data);
@@ -259,7 +297,7 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
             ImageOffset = new Offset3D(region.X, region.Y, 0),
             ImageExtent = new Extent3D(region.Width, region.Height, 1),
         };
-        _ctx.Device.Vk.CmdCopyBufferToImage(Commands.Handle, buffer, _ctx.Device.NativeImage(target), ImageLayout.General, 1, &copy);
+        _ctx.Device.Vk.CmdCopyBufferToImage(Commands.Handle, buffer, _ctx.Device.NativeImage(target), dstLayout, 1, &copy);
         Uploader.TransferBarrier(_ctx.Device.Vk, Commands.Handle);
     }
 
@@ -300,6 +338,19 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
     /// </summary>
     public void Dispose()
     {
+        if (_ctx.Device.OptimalLayouts && _batchTouched.Count > 0)
+        {
+            foreach (var t in _batchTouched)
+            {
+                _ctx.Device.PlanTransition(t.TextureIndex, t.BaseLevel, t.Levels, t.BaseLayer, t.Layers,
+                    _ctx.Device.ReadLayout(t.IsDepth), PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, _barriers);
+                if (!_immediate) _ctx.PreFrameTouched.Remove(t);
+            }
+
+            GpuContext.FlushBarriers(_ctx.Device.Vk, Commands.Handle, _barriers);
+        }
+
+        _batchTouched.Clear();
         if (!_immediate) return;
 
         _ctx.Device.EndImmediate(Commands.Handle);

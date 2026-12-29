@@ -123,8 +123,10 @@ sealed unsafe class CharacterOcclusionPass : IDisposable
     /// </summary>
     void PushTraceDescriptors(CommandList cmd, GiScene scene, GpuTexture depth, GpuTexture surface, GpuTexture output, Transient constants)
     {
-        var depthInfo = SampledImage(depth);
-        var surfaceInfo = SampledImage(surface);
+        var depthInfo = SampledImage(cmd, depth);
+        var surfaceInfo = SampledImage(cmd, surface);
+        cmd.TransitionLayout(output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(output.View().Index), ImageLayout.General);
         var top = scene.Top!.Handle;
         var asWrite = new WriteDescriptorSetAccelerationStructureKHR
@@ -157,10 +159,14 @@ sealed unsafe class CharacterOcclusionPass : IDisposable
     }
 
     /// <summary>
-    /// <paramref name="texture"/> read through <see cref="_sampler"/>.
+    /// <paramref name="texture"/> read through <see cref="_sampler"/> in its active read layout.
     /// </summary>
-    DescriptorImageInfo SampledImage(GpuTexture texture) =>
-        new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index), ImageLayout.General);
+    DescriptorImageInfo SampledImage(CommandList cmd, GpuTexture texture)
+    {
+        cmd.TransitionToRead(texture);
+        return new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index),
+            _ctx.Device.ReadLayout(texture.Desc));
+    }
 
     /// <summary>
     /// A descriptor write of image <paramref name="info"/> as <paramref name="type"/> at <paramref name="binding"/>.

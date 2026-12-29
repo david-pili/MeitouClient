@@ -236,6 +236,7 @@ public sealed unsafe partial class GpuContext
     void EndUploads(CommandBuffer upload)
     {
         Device.Faults.Markers?.End(upload, _uploadMarker);
+        EndPreFrameLayouts(upload);
         FullBarrier(upload);
         VulkanException.Check(Device.Vk.EndCommandBuffer(upload), "vkEndCommandBuffer");
     }

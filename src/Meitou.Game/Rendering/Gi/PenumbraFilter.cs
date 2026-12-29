@@ -632,8 +632,10 @@ sealed unsafe class PenumbraFilter : IDisposable
         var parameters = new Params { Inverse = inverse, Size = new Vector4(t.Width, t.Height, pixelSlope, 0) };
         var constants = _ctx.Frame.Constants.Write<Params>(new ReadOnlySpan<Params>(&parameters, 1), 256);
         var images = stackalloc DescriptorImageInfo[2];
-        images[0] = Sampled(t.Depth);
-        images[1] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_planes.View().Index), ImageLayout.General);
+        images[0] = Sampled(cmd, t.Depth);
+        cmd.TransitionLayout(_planes!, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
+        images[1] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_planes!.View().Index), ImageLayout.General);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(constants.Handle.Index), constants.Offset, (ulong)sizeof(Params));
         var writes = stackalloc WriteDescriptorSet[3];
         writes[0] = Image(0, DescriptorType.CombinedImageSampler, &images[0]);
@@ -679,11 +681,13 @@ sealed unsafe class PenumbraFilter : IDisposable
         ulong listsSize, bool half = false, bool rg16f = false)
     {
         var images = stackalloc DescriptorImageInfo[5];
-        images[0] = Sampled(t.Depth);
-        images[1] = Sampled(t.Surface);
-        images[2] = Sampled(input);
+        images[0] = Sampled(cmd, t.Depth);
+        images[1] = Sampled(cmd, t.Surface);
+        images[2] = Sampled(cmd, input);
+        cmd.TransitionLayout(output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         images[3] = new DescriptorImageInfo(default, _ctx.Device.ViewAt(output.View().Index), ImageLayout.General);
-        images[4] = Sampled(_planes!);
+        images[4] = Sampled(cmd, _planes!);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(constants.Handle.Index), constants.Offset, (ulong)sizeof(Params));
         var cells = listed
             ? new DescriptorBufferInfo(_ctx.Device.BufferAt(lists.Index), 0, listsSize)
@@ -710,10 +714,14 @@ sealed unsafe class PenumbraFilter : IDisposable
     }
 
     /// <summary>
-    /// A texture read through the nearest sampler.
+    /// A texture read through the nearest sampler in its active read layout.
     /// </summary>
-    DescriptorImageInfo Sampled(GpuTexture texture) =>
-        new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index), ImageLayout.General);
+    DescriptorImageInfo Sampled(CommandList cmd, GpuTexture texture)
+    {
+        cmd.TransitionToRead(texture);
+        return new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index),
+            _ctx.Device.ReadLayout(texture.Desc));
+    }
 
     /// <summary>
     /// An image's descriptor write at <paramref name="binding"/>.

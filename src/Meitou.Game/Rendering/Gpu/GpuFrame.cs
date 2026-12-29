@@ -62,7 +62,7 @@ public sealed unsafe class GpuFrame : IDisposable, IGpuFrame
 
         Stats = new GpuStats();
         Commands = new CommandList(ctx, Stats);
-        PreFrame = new CommandList(ctx, Stats);
+        PreFrame = new CommandList(ctx, Stats) { IsPreFrame = true };
         Timestamps = new QueryArena(_device);
         States = new ResourceStates();
         Parallel = new ParallelPass(ctx);

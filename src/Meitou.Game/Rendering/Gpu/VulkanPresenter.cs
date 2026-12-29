@@ -265,8 +265,7 @@ public sealed unsafe class VulkanPresenter : IDisposable
 
         var dst = _images[_imageIndex];
         var list = (CommandList)_ctx.BeginNative("present");
-        var cb = list.Handle;
-        RecordBlit(cb, dst, src, topDown);
+        RecordBlit(list, dst, src, topDown);
         _ctx.EndNative(list);
         var wait = _acquired[_device.Frames.Slot];
         var signal = _rendered[_imageIndex];
@@ -279,9 +278,12 @@ public sealed unsafe class VulkanPresenter : IDisposable
     /// Records the blit of <paramref name="src"/> into the swapchain image <paramref name="dst"/> (flipped unless <paramref name="topDown"/> is
     /// given) and the barrier that hands the image on.
     /// </summary>
-    void RecordBlit(CommandBuffer cb, Image dst, GpuTexture src, GpuTexture? topDown)
+    void RecordBlit(CommandList list, Image dst, GpuTexture src, GpuTexture? topDown)
     {
+        var cb = list.Handle;
         int w = src.Desc.Width, h = src.Desc.Height;
+        var srcLayout = _device.TransferSrcLayout;
+        list.TransitionLayout(src, srcLayout, PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, recordTouched: true);
 
         // The source stage is the one the acquire semaphore is waited at (below): the layout change then waits for the image to be released.
         Barrier(cb, dst, ImageLayout.Undefined, ImageLayout.TransferDstOptimal, PipelineStageFlags2.TransferBit, AccessFlags2.None,
@@ -298,7 +300,7 @@ public sealed unsafe class VulkanPresenter : IDisposable
         bool flip = topDown is null;
         blit.DstOffsets[0] = new Offset3D(0, flip ? (int)_extent.Height : 0, 0);
         blit.DstOffsets[1] = new Offset3D((int)_extent.Width, flip ? 0 : (int)_extent.Height, 1);
-        _vk.CmdBlitImage(cb, _ctx.Device.NativeImage(src), ImageLayout.General, dst, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Nearest);
+        _vk.CmdBlitImage(cb, _ctx.Device.NativeImage(src), srcLayout, dst, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Nearest);
 
         // Through AMD's swapchain the image is a replacement back buffer that its UI composition samples (it expects shader-read layout) and
         // it moves the real swapchain image to present itself; the next frame's Undefined -> TransferDst barrier discards the contents either way.

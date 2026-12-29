@@ -1,9 +1,15 @@
+using System.Runtime.InteropServices;
 using Meitou.Game.Rendering.Frame;
 using Meitou.Game.Rendering.Gpu.Core;
 using Meitou.Game.Rendering.Gpu.Shaders;
 using Silk.NET.Vulkan;
 
 namespace Meitou.Game.Rendering.Gpu;
+
+/// <summary>
+/// A subresource box touched by a render pass, compute storage write, or transfer that should revert to its read layout at pass/segment end.
+/// </summary>
+internal readonly record struct TouchedSubresource(int TextureIndex, int BaseLevel, int Levels, int BaseLayer, int Layers, bool IsDepth);
 
 /// <summary>
 /// The device doesn't have what the native renderer requires (owner decision 1).
@@ -252,12 +258,28 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         try
         {
             var cb = Device.BeginImmediate();
+            var srcLayout = Device.TransferSrcLayout;
+            var barriers = new List<ImageMemoryBarrier2>(1);
+            if (Device.OptimalLayouts)
+            {
+                Device.PlanTransition(texture.Index, 0, 1, layer, 1, srcLayout, PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit,
+                    barriers);
+                FlushBarriers(Device.Vk, cb, barriers);
+            }
+
             var region = new BufferImageCopy
             {
                 ImageSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(texture.Desc), 0, (uint)layer, 1),
                 ImageExtent = new Extent3D((uint)w, (uint)h, 1),
             };
-            Device.Vk.CmdCopyImageToBuffer(cb, Device.NativeImage(texture), ImageLayout.General, buffer.Buffer, 1, &region);
+            Device.Vk.CmdCopyImageToBuffer(cb, Device.NativeImage(texture), srcLayout, buffer.Buffer, 1, &region);
+            if (Device.OptimalLayouts && texture.Desc.Use.HasFlag(TextureUse.Sampled))
+            {
+                Device.PlanTransition(texture.Index, 0, 1, layer, 1, Device.ReadLayout(texture.Desc), PipelineStageFlags2.AllCommandsBit,
+                    AccessFlags2.ShaderReadBit, barriers);
+                FlushBarriers(Device.Vk, cb, barriers);
+            }
+
             Device.EndImmediate(cb);
             Device.Allocator.Invalidate(buffer.Allocation);
             return new ReadOnlySpan<byte>(buffer.Mapped, (int)size).ToArray();
@@ -335,7 +357,7 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
                     break;
                 case GpuSlotKind.CombinedSampler:
                     images[i] = new DescriptorImageInfo(Device.SamplerAt(b.Texture.Sampler.Index), Device.ViewAt(b.Texture.View.Index),
-                        ImageLayout.General);
+                        Device.ReadLayout(Device.IsDepthView(b.Texture.View.Index)));
                     writes[i].DescriptorType = DescriptorType.CombinedImageSampler;
                     writes[i].PImageInfo = &images[i];
                     break;
@@ -443,25 +465,34 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         var image = aliased
             ? Device.Allocator.CreateAliasedImage(in info, desc.Transient!.Value, aspect, name)
             : Device.Allocator.CreateImage(in info, MemoryKind.DeviceLocal, name, desc.Streamed);
+        var initialLayout = InitialLayoutFor(desc);
+        int texIndex = Device.AddTexture(image.Image, image, owned: true, desc, initialLayout);
+        if (aliased && image.TransientSlot is { } slot)
+        {
+            slot.TextureIndex = texIndex;
+            slot.InitialLayout = initialLayout;
+        }
+
         bool immediate = cmd.Handle == 0 && !Frame.Open;
         var cb = immediate ? Device.BeginImmediate() : cmd.Handle != 0 ? cmd : Frame.PreFrame.Handle;
         if (aliased && Frame.Open && cb.Handle == Frame.Commands.Handle.Handle)
         {
-            Device.Allocator.Transient.RecordAcquireBarrier(cb, image.Image, aspect);
+            Device.Allocator.Transient.RecordAcquireBarrier(cb, image.Image, aspect, initialLayout, texIndex);
         }
         else
         {
-            ToGeneral(Device.Vk, cb, image.Image, aspect);
+            TransitionFromUndefined(Device.Vk, cb, image.Image, aspect, initialLayout);
             if (immediate) Device.EndImmediate(cb);
-            if (aliased && Frame.Open) Device.Allocator.Transient.RecordAcquireBarrier(Frame.Commands.Handle, image.Image, aspect);
+            if (aliased && Frame.Open)
+                Device.Allocator.Transient.RecordAcquireBarrier(Frame.Commands.Handle, image.Image, aspect, initialLayout, texIndex);
         }
 
-        return new GpuTexture(this, desc, Device.AddTexture(image.Image, image, owned: true, desc));
+        return new GpuTexture(this, desc, texIndex);
     }
 
     /// <summary>
     /// Transitions every live aliased image whose <see cref="TransientLifetime.First"/> equals <paramref name="phase"/>
-    /// from <c>UNDEFINED</c> to <c>GENERAL</c> with a batched aliasing barrier on the frame's command buffer.
+    /// from <c>UNDEFINED</c> to its initial layout with a batched aliasing barrier on the frame's command buffer.
     /// </summary>
     public void BeginTransientPhase(TransientPhase phase)
     {
@@ -480,14 +511,18 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         var info = ImageInfo(desc);
         var image = Device.Allocator.CreateImage(in info, MemoryKind.DeviceLocal, desc.Name.Length > 0 ? desc.Name : "native texture", desc.Streamed,
             ownMemory: true);
-        return new GpuTexture(this, desc, Device.AddTexture(image.Image, image, owned: true, desc));
+        return new GpuTexture(this, desc, Device.AddTexture(image.Image, image, owned: true, desc, InitialLayoutFor(desc)));
     }
 
     /// <summary>
-    /// Records the transition of a texture made by <see cref="CreateTextureOffThread"/> into the layout every texture is used in.
+    /// Records the transition of a texture made by <see cref="CreateTextureOffThread"/> into its initial layout.
     /// </summary>
-    internal void InitTexture(GpuTexture texture, CommandBuffer cmd) =>
-        ToGeneral(Device.Vk, cmd, Device.TextureAt(texture.Index).Image, GlConventions.VkAspect(texture.Desc));
+    internal void InitTexture(GpuTexture texture, CommandBuffer cmd)
+    {
+        var initial = InitialLayoutFor(texture.Desc);
+        TransitionFromUndefined(Device.Vk, cmd, Device.TextureAt(texture.Index).Image, GlConventions.VkAspect(texture.Desc), initial);
+        Device.ResetTextureLayout(texture.Index, initial);
+    }
 
     /// <summary>
     /// A view of a texture's level and layer range (the device cuts it and keeps it).
@@ -522,7 +557,26 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
     /// <summary>
     /// A texture over someone else's image (the interop's export of a GL texture): the image is not ours to free.
     /// </summary>
-    internal GpuTexture BorrowTexture(TextureDesc desc, Image image) => new(this, desc, Device.AddTexture(image, null, owned: false, desc));
+    internal GpuTexture BorrowTexture(TextureDesc desc, Image image, ImageLayout? initialLayout = null)
+    {
+        var layout = initialLayout ?? (Device.OptimalLayouts ? Device.ReadLayout(desc) : ImageLayout.General);
+        return new(this, desc, Device.AddTexture(image, null, owned: false, desc, layout));
+    }
+
+    /// <summary>
+    /// Initial Vulkan layout for a newly created texture in the active layout mode.
+    /// </summary>
+    internal ImageLayout InitialLayoutFor(TextureDesc desc)
+    {
+        if (!Device.OptimalLayouts) return ImageLayout.General;
+        if (desc.Use.HasFlag(TextureUse.Sampled)) return Device.ReadLayout(desc);
+        if (desc.Use.HasFlag(TextureUse.Storage)) return ImageLayout.General;
+        if (desc.Use.HasFlag(TextureUse.ShadingRate)) return Device.ShadingRateLayout;
+        if (desc.Use.HasFlag(TextureUse.ColourTarget)) return Device.ColorAttachmentLayout;
+        if (desc.Use.HasFlag(TextureUse.DepthTarget)) return Device.DepthAttachmentLayout();
+        if (desc.Use.HasFlag(TextureUse.TransferDst)) return Device.TransferDstLayout;
+        return Device.TransferSrcLayout;
+    }
 
     /// <summary>
     /// The Vulkan image create info of a texture description: a 2D optimal-tiling image (six layers per cube), its usage from the description's uses.
@@ -558,7 +612,13 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
     /// <summary>
     /// Records a barrier moving a whole image from undefined to GENERAL layout (everything after waits on it).
     /// </summary>
-    internal static void ToGeneral(Vk vk, CommandBuffer cb, Image image, ImageAspectFlags aspect)
+    internal static void ToGeneral(Vk vk, CommandBuffer cb, Image image, ImageAspectFlags aspect) =>
+        TransitionFromUndefined(vk, cb, image, aspect, ImageLayout.General);
+
+    /// <summary>
+    /// Records a barrier moving a whole image from undefined to <paramref name="targetLayout"/> (everything after waits on it).
+    /// </summary>
+    internal static void TransitionFromUndefined(Vk vk, CommandBuffer cb, Image image, ImageAspectFlags aspect, ImageLayout targetLayout)
     {
         var barrier = new ImageMemoryBarrier2
         {
@@ -568,7 +628,7 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
             DstStageMask = PipelineStageFlags2.AllCommandsBit,
             DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
             OldLayout = ImageLayout.Undefined,
-            NewLayout = ImageLayout.General,
+            NewLayout = targetLayout,
             SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
             DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
             Image = image,
@@ -577,6 +637,108 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         var info = new DependencyInfo { SType = StructureType.DependencyInfo, ImageMemoryBarrierCount = 1, PImageMemoryBarriers = &barrier };
         vk.CmdPipelineBarrier2(cb, &info);
     }
+
+    #region Layout tracking
+
+    /// <summary>
+    /// Subresources written or moved out of read layout during the currently open native segment.
+    /// </summary>
+    internal readonly HashSet<TouchedSubresource> SegmentTouched = [];
+
+    /// <summary>
+    /// Subresources written or moved out of read layout during the open frame's upload/pre-frame command buffer.
+    /// </summary>
+    internal readonly HashSet<TouchedSubresource> PreFrameTouched = [];
+
+    /// <summary>
+    /// Reusable scratch barrier list for end-of-segment and end-of-upload layout restoration.
+    /// </summary>
+    readonly List<ImageMemoryBarrier2> _endLayoutBarriers = [];
+
+    /// <summary>
+    /// Records a subresource box of a sampled texture as requiring restoration to read layout before subsequent passes/frames read it.
+    /// </summary>
+    internal void RecordTouched(CommandList list, GpuTexture texture, int baseLevel = 0, int levels = 0, int baseLayer = 0, int layers = 0)
+    {
+        if (!Device.OptimalLayouts || (texture.Desc.Use & TextureUse.Sampled) == 0) return;
+
+        int totalLayers = texture.Desc.Kind == TextureKind.Cube ? 6 * Math.Max(texture.Desc.Layers, 1) : Math.Max(texture.Desc.Layers, 1);
+        int l = layers <= 0 ? totalLayers - baseLayer : layers;
+        int m = levels <= 0 ? texture.Desc.Levels - baseLevel : levels;
+        bool isDepth = texture.Desc.IsDepth && texture.Desc.Use.HasFlag(TextureUse.DepthTarget);
+        var entry = new TouchedSubresource(texture.Index, baseLevel, m, baseLayer, l, isDepth);
+        (list.IsPreFrame ? PreFrameTouched : SegmentTouched).Add(entry);
+    }
+
+    /// <summary>
+    /// Records the subresource box of <paramref name="view"/> if its owning texture has <see cref="TextureUse.Sampled"/>.
+    /// </summary>
+    internal void RecordViewTouched(CommandList list, GpuView view)
+    {
+        if (!Device.OptimalLayouts || view.IsNull) return;
+
+        var meta = Device.ViewMetaAt(view.Index);
+        if (meta.TextureIndex <= 0 || (Device.TextureAt(meta.TextureIndex).Desc.Use & TextureUse.Sampled) == 0) return;
+
+        var entry = new TouchedSubresource(meta.TextureIndex, meta.BaseLevel, meta.Levels, meta.BaseLayer, meta.Layers, meta.IsDepth);
+        (list.IsPreFrame ? PreFrameTouched : SegmentTouched).Add(entry);
+    }
+
+    /// <summary>
+    /// Transitions any subresources remaining in <see cref="SegmentTouched"/> back to their read layout on <paramref name="segment"/>.
+    /// </summary>
+    internal void EndSegmentLayouts(CommandList segment) => FlushTouchedToRead(segment.Handle, SegmentTouched);
+
+    /// <summary>
+    /// Transitions any subresources remaining in <see cref="PreFrameTouched"/> back to their read layout on <paramref name="upload"/>.
+    /// </summary>
+    internal void EndPreFrameLayouts(CommandBuffer upload) => FlushTouchedToRead(upload, PreFrameTouched);
+
+    /// <summary>
+    /// Transitions all <paramref name="touched"/> entries back to their read layout on <paramref name="cb"/> and clears the set.
+    /// </summary>
+    void FlushTouchedToRead(CommandBuffer cb, HashSet<TouchedSubresource> touched)
+    {
+        if (!Device.OptimalLayouts || touched.Count == 0)
+        {
+            touched.Clear();
+            return;
+        }
+
+        _endLayoutBarriers.Clear();
+        foreach (var t in touched)
+        {
+            Device.PlanTransition(t.TextureIndex, t.BaseLevel, t.Levels, t.BaseLayer, t.Layers,
+                Device.ReadLayout(t.IsDepth), PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, _endLayoutBarriers);
+        }
+
+        FlushBarriers(Device.Vk, cb, _endLayoutBarriers);
+        touched.Clear();
+    }
+
+    /// <summary>
+    /// Emits a single batched <c>vkCmdPipelineBarrier2</c> for <paramref name="barriers"/> and clears the list.
+    /// </summary>
+    internal static void FlushBarriers(Vk vk, CommandBuffer cb, List<ImageMemoryBarrier2> barriers)
+    {
+        if (barriers.Count == 0) return;
+
+        var span = CollectionsMarshal.AsSpan(barriers);
+        fixed (ImageMemoryBarrier2* p = span)
+        {
+            var dep = new DependencyInfo
+            {
+                SType = StructureType.DependencyInfo,
+                ImageMemoryBarrierCount = (uint)barriers.Count,
+                PImageMemoryBarriers = p,
+            };
+            vk.CmdPipelineBarrier2(cb, &dep);
+        }
+
+        barriers.Clear();
+    }
+
+    #endregion
 
     #endregion
 

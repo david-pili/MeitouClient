@@ -513,7 +513,7 @@ static unsafe class SlTypes
             Type = 0,   // eTex2d
             Native = (nint)ctx.Device.NativeImage(texture).Handle,
             View = (nint)ctx.Device.NativeView(texture).Handle,
-            State = (uint)ImageLayout.General,
+            State = (uint)ctx.Device.CurrentLayout(texture.Index),
             Width = (uint)d.Width,
             Height = (uint)d.Height,
             NativeFormat = (uint)GlConventions.VkFormat(d.Format),

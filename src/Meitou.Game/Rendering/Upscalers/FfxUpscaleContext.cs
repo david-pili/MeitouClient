@@ -138,6 +138,13 @@ internal sealed unsafe class FfxUpscaleContext : IDisposable
     {
         var desc = DispatchDescFor(i);
         var list = (CommandList)_ctx.BeginNative("fsr upscale");
+        const PipelineStageFlags2 allStages = PipelineStageFlags2.AllCommandsBit;
+        const AccessFlags2 rw = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        list.TransitionLayout(i.Colour, ImageLayout.General, allStages, rw, recordTouched: true);
+        list.TransitionLayout(i.Depth, ImageLayout.General, allStages, rw, recordTouched: true);
+        list.TransitionLayout(i.Motion, ImageLayout.General, allStages, rw, recordTouched: true);
+        if (i.Reactive is { } reactive) list.TransitionLayout(reactive, ImageLayout.General, allStages, rw, recordTouched: true);
+        list.TransitionLayout(i.Output, ImageLayout.General, allStages, rw, recordTouched: true);
         desc.CommandList = list.Handle.Handle;
         nint c = _context;
         uint rc = _dispatch(&c, &desc);

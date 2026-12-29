@@ -698,10 +698,15 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
     }
 
     /// <summary>
-    /// Copies <paramref name="src"/> into <paramref name="dst"/> upside down (both in GENERAL): bottom-up to top-down.
+    /// Copies <paramref name="src"/> into <paramref name="dst"/> upside down (bottom-up to top-down) with tracked transfer layout transitions.
     /// </summary>
-    internal static void Flip(Vk vk, CommandBuffer cb, Image src, Image dst, int w, int h)
+    internal static void Flip(CommandList list, VulkanDevice device, GpuTexture src, GpuTexture dst, int w, int h, bool recordDst = true)
     {
+        var srcLayout = device.TransferSrcLayout;
+        var dstLayout = device.TransferDstLayout;
+        list.TransitionLayout(src, srcLayout, PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, recordTouched: true);
+        list.TransitionLayout(dst, dstLayout, PipelineStageFlags2.BlitBit, AccessFlags2.TransferWriteBit, recordTouched: recordDst);
+
         var blit = new ImageBlit
         {
             SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
@@ -713,7 +718,7 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
         // Row 0 of the destination is the last row of the source.
         blit.DstOffsets[0] = new Offset3D(0, h, 0);
         blit.DstOffsets[1] = new Offset3D(w, 0, 1);
-        vk.CmdBlitImage(cb, src, ImageLayout.General, dst, ImageLayout.General, 1, &blit, Filter.Nearest);
+        device.Vk.CmdBlitImage(list.Handle, device.NativeImage(src), srcLayout, device.NativeImage(dst), dstLayout, 1, &blit, Filter.Nearest);
     }
 
     /// <summary>
@@ -759,7 +764,7 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
             Forward = new Float3 { X = i.Forward.X, Y = i.Forward.Y, Z = i.Forward.Z },
         };
         var desc = PrepareDescription(i, id, depth, motion);
-        uint rc = DispatchPrepare(desc, camera, reset);
+        uint rc = DispatchPrepare(desc, depth, motion, camera, reset);
         if (rc != 0) return Fail($"ffxDispatch (prepare) returned {rc}");
 
         Prepared = true;
@@ -774,8 +779,8 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
         var depth = Target(ref _depthFlipped, i.Depth.Desc.Format, i.RenderWidth, i.RenderHeight, "fg depth top-down");
         var motion = Target(ref _motionFlipped, i.Motion.Desc.Format, i.RenderWidth, i.RenderHeight, "fg motion top-down");
         var list = (CommandList)_ctx.BeginNative("fg flip depth and motion");
-        Flip(_device.Vk, list.Handle, _device.NativeImage(i.Depth), _device.NativeImage(depth), i.RenderWidth, i.RenderHeight);
-        Flip(_device.Vk, list.Handle, _device.NativeImage(i.Motion), _device.NativeImage(motion), i.RenderWidth, i.RenderHeight);
+        Flip(list, _device, i.Depth, depth, i.RenderWidth, i.RenderHeight);
+        Flip(list, _device, i.Motion, motion, i.RenderWidth, i.RenderHeight);
         _ctx.EndNative(list);
 
         return (depth, motion);
@@ -805,9 +810,13 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
     /// <summary>
     /// Records the prepare dispatch with the chosen API's camera layout.
     /// </summary>
-    uint DispatchPrepare(PrepareDesc desc, CameraInfoDesc camera, bool reset)
+    uint DispatchPrepare(PrepareDesc desc, GpuTexture depth, GpuTexture motion, CameraInfoDesc camera, bool reset)
     {
         var cmd = (CommandList)_ctx.BeginNative("fg prepare");
+        const PipelineStageFlags2 allStages = PipelineStageFlags2.AllCommandsBit;
+        const AccessFlags2 rw = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        cmd.TransitionLayout(depth, ImageLayout.General, allStages, rw, recordTouched: true);
+        cmd.TransitionLayout(motion, ImageLayout.General, allStages, rw, recordTouched: true);
         desc.CommandList = cmd.Handle.Handle;
         uint rc;
         if (_ml)
@@ -892,13 +901,23 @@ public sealed unsafe class FrameGeneration : IFrameGenerator
         {
             if (topDown)
             {
+                if (_device.OptimalLayouts)
+                {
+                    var list = (CommandList)_ctx.BeginNative("fg ui layout");
+                    list.TransitionLayout(ui!, ImageLayout.General, PipelineStageFlags2.AllCommandsBit,
+                        AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit, recordTouched: false);
+                    _ctx.EndNative(list);
+                }
+
                 registered = Input(_ctx, ui!);
             }
             else
             {
                 var flipped = Target(ref _uiFlipped, InternalFormat.Rgba8, _displayWidth, _displayHeight, "fg ui top-down");
                 var list = (CommandList)_ctx.BeginNative("fg flip ui");
-                Flip(_device.Vk, list.Handle, _device.NativeImage(ui!), _device.NativeImage(flipped), _displayWidth, _displayHeight);
+                Flip(list, _device, ui!, flipped, _displayWidth, _displayHeight, recordDst: false);
+                list.TransitionLayout(flipped, ImageLayout.General, PipelineStageFlags2.AllCommandsBit,
+                    AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit, recordTouched: false);
                 _ctx.EndNative(list);
                 registered = Input(_ctx, flipped);
             }

@@ -11,11 +11,27 @@ using Buffer = Silk.NET.Vulkan.Buffer;
 namespace Meitou.Game.Rendering.Gpu;
 
 /// <summary>
-/// An attachment of a <see cref="RenderingDesc"/>: a view in GENERAL layout, its load op and clear value (stores always). The depth clear defaults to
-/// 1 (conventional targets rely on it); scene-convention targets pass <see cref="DepthConvention.Clear"/>.
+/// An attachment of a <see cref="RenderingDesc"/>: a view, its load op, clear value, optional MSAA resolve target, whether to discard on end,
+/// and whether depth is read-only. The depth clear defaults to 1 (conventional targets rely on it); scene-convention targets pass
+/// <see cref="DepthConvention.Clear"/>.
 /// </summary>
 public readonly record struct RenderTarget(GpuView View, LoadOp Load = LoadOp.Load, ClearColour Clear = default, float DepthClear = 1f)
 {
+    /// <summary>
+    /// Optional single-sample resolve target for MSAA colour attachments.
+    /// </summary>
+    public GpuView ResolveView { get; init; }
+
+    /// <summary>
+    /// True to discard the attachment contents at pass end (StoreOp.DontCare), e.g. after resolving MSAA colour.
+    /// </summary>
+    public bool Discard { get; init; }
+
+    /// <summary>
+    /// True for read-only depth attachments (no depth writes in this pass), allowing DepthStencilReadOnlyOptimal layout.
+    /// </summary>
+    public bool ReadOnly { get; init; }
+
     /// <summary>
     /// No view: the attachment is not there.
     /// </summary>
@@ -73,6 +89,31 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// What this list last bound (the redundancy filter for the pipeline and the vertex and index buffers).
     /// </summary>
     readonly BoundState _bound = new();
+
+    /// <summary>
+    /// Reusable barrier scratch list for batched pre-pass, pre-dispatch, and transfer layout transitions.
+    /// </summary>
+    readonly List<ImageMemoryBarrier2> _barriers = [];
+
+    /// <summary>
+    /// Reusable scratch list keeping touched subresources that overlap the current render pass's writable attachments.
+    /// </summary>
+    readonly List<TouchedSubresource> _keepTouched = [];
+
+    /// <summary>
+    /// True while recording between <see cref="BeginRendering"/> and <see cref="EndRendering"/>.
+    /// </summary>
+    bool _inRendering;
+
+    /// <summary>
+    /// True when this list was begun as a secondary command buffer (<see cref="BeginSecondary"/>).
+    /// </summary>
+    bool _isSecondary;
+
+    /// <summary>
+    /// True for the frame's pre-frame upload/prepare command list (<see cref="GpuFrame.PreFrame"/>).
+    /// </summary>
+    internal bool IsPreFrame { get; init; }
 
     // The per-draw and per-segment commands, called through the device's own entry points (vkGetDeviceProcAddr: the driver's, or the top
     // layer's when validation is on) instead of Silk.NET's per-call vtable lookup and cast (docs/renderer-native.md 9: ~0.02 us a draw).
@@ -219,6 +260,8 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// </summary>
     public void BeginRendering(in RenderingDesc d, bool secondaries = false)
     {
+        if (_device.OptimalLayouts) PrepareRenderingBarriers(in d);
+
         // The colour attachments: the main one, then the extra one (location 1) when there is one.
         _device.Faults.Markers?.Rendered([d.Colour.View.Index, d.Extra.View.Index, d.Extra2.View.Index, d.Extra3.View.Index, d.Depth.View.Index]);
         var colours = stackalloc RenderingAttachmentInfo[4];
@@ -231,16 +274,16 @@ public sealed unsafe class CommandList : IGpuCommandList
         {
             SType = StructureType.RenderingAttachmentInfo,
             ImageView = _device.ViewAt(d.Depth.View.Index),
-            ImageLayout = ImageLayout.General,
+            ImageLayout = _device.DepthAttachmentLayout(d.Depth.ReadOnly),
             LoadOp = GlConventions.VkLoadOp(d.Depth.Load),
-            StoreOp = AttachmentStoreOp.Store,
+            StoreOp = d.Depth.Discard ? AttachmentStoreOp.DontCare : AttachmentStoreOp.Store,
             ClearValue = new ClearValue(depthStencil: new ClearDepthStencilValue(d.Depth.DepthClear, 0)),
         };
         var rate = new RenderingFragmentShadingRateAttachmentInfoKHR
         {
             SType = StructureType.RenderingFragmentShadingRateAttachmentInfoKhr,
             ImageView = _device.ViewAt(d.ShadingRate.Index),
-            ImageLayout = ImageLayout.General,
+            ImageLayout = _device.ShadingRateLayout,
             ShadingRateAttachmentTexelSize = new Extent2D((uint)d.ShadingRateTexel, (uint)d.ShadingRateTexel),
         };
         var info = new RenderingInfo
@@ -258,21 +301,143 @@ public sealed unsafe class CommandList : IGpuCommandList
         stats?.Rendering(this, before: true);
         _vk.CmdBeginRendering(Handle, &info);
         stats?.Rendering(this, before: false);
+        _inRendering = true;
         _bound.Forget();
     }
 
     /// <summary>
-    /// A colour attachment of <see cref="BeginRendering"/>: the target's view in GENERAL layout, its load and clear, stored.
+    /// Batches pre-pass layout transitions outside <c>BeginRendering</c>: reverts previously touched subresources not attached here back to
+    /// their read layout and moves this pass's attachments to their attachment layouts.
     /// </summary>
-    RenderingAttachmentInfo ColourAttachment(in RenderTarget t) => new()
+    void PrepareRenderingBarriers(in RenderingDesc d)
     {
-        SType = StructureType.RenderingAttachmentInfo,
-        ImageView = _device.ViewAt(t.View.Index),
-        ImageLayout = ImageLayout.General,
-        LoadOp = GlConventions.VkLoadOp(t.Load),
-        StoreOp = AttachmentStoreOp.Store,
-        ClearValue = new ClearValue(new ClearColorValue(t.Clear.R, t.Clear.G, t.Clear.B, t.Clear.A)),
-    };
+        if (_ctx.SegmentTouched.Count > 0)
+        {
+            _keepTouched.Clear();
+            foreach (var t in _ctx.SegmentTouched)
+            {
+                if (OverlapsAttachment(in t, in d))
+                {
+                    _keepTouched.Add(t);
+                    continue;
+                }
+
+                _device.PlanTransition(t.TextureIndex, t.BaseLevel, t.Levels, t.BaseLayer, t.Layers,
+                    _device.ReadLayout(t.IsDepth), PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, _barriers);
+            }
+
+            _ctx.SegmentTouched.Clear();
+            foreach (var k in _keepTouched) _ctx.SegmentTouched.Add(k);
+            _keepTouched.Clear();
+        }
+
+        PlanColourAttachmentBarrier(d.Colour);
+        PlanColourAttachmentBarrier(d.Extra);
+        PlanColourAttachmentBarrier(d.Extra2);
+        PlanColourAttachmentBarrier(d.Extra3);
+
+        if (!d.Depth.IsNull)
+        {
+            var depthAccess = d.Depth.ReadOnly
+                ? AccessFlags2.DepthStencilAttachmentReadBit
+                : AccessFlags2.DepthStencilAttachmentReadBit | AccessFlags2.DepthStencilAttachmentWriteBit;
+            PlanViewTransition(d.Depth.View, _device.DepthAttachmentLayout(d.Depth.ReadOnly),
+                PipelineStageFlags2.EarlyFragmentTestsBit | PipelineStageFlags2.LateFragmentTestsBit, depthAccess,
+                recordTouched: !d.Depth.ReadOnly);
+        }
+
+        if (!d.ShadingRate.IsNull)
+        {
+            PlanViewTransition(d.ShadingRate, _device.ShadingRateLayout,
+                PipelineStageFlags2.FragmentShadingRateAttachmentBitKhr, AccessFlags2.FragmentShadingRateAttachmentReadBitKhr,
+                recordTouched: true);
+        }
+
+        GpuContext.FlushBarriers(_vk, Handle, _barriers);
+    }
+
+    /// <summary>
+    /// Plans transitions for a colour attachment and its optional MSAA resolve target.
+    /// </summary>
+    void PlanColourAttachmentBarrier(RenderTarget target)
+    {
+        if (target.IsNull) return;
+
+        var layout = _device.ColorAttachmentLayout;
+        const AccessFlags2 access = AccessFlags2.ColorAttachmentReadBit | AccessFlags2.ColorAttachmentWriteBit;
+        PlanViewTransition(target.View, layout, PipelineStageFlags2.ColorAttachmentOutputBit, access, recordTouched: true);
+        if (!target.ResolveView.IsNull)
+            PlanViewTransition(target.ResolveView, layout, PipelineStageFlags2.ColorAttachmentOutputBit, access, recordTouched: true);
+    }
+
+    /// <summary>
+    /// Appends a layout transition for the subresource range covered by <paramref name="view"/> and optionally tracks it as touched.
+    /// </summary>
+    void PlanViewTransition(GpuView view, ImageLayout layout, PipelineStageFlags2 dstStage, AccessFlags2 dstAccess, bool recordTouched)
+    {
+        var meta = _device.ViewMetaAt(view.Index);
+        if (meta.TextureIndex <= 0) return;
+
+        _device.PlanTransition(meta.TextureIndex, meta.BaseLevel, meta.Levels, meta.BaseLayer, meta.Layers,
+            layout, dstStage, dstAccess, _barriers);
+        if (recordTouched) _ctx.RecordViewTouched(this, view);
+    }
+
+    /// <summary>
+    /// True if <paramref name="t"/> overlaps any writable attachment (or shading rate attachment) of <paramref name="d"/>.
+    /// </summary>
+    bool OverlapsAttachment(in TouchedSubresource t, in RenderingDesc d) =>
+        OverlapsView(in t, d.Colour.View) || OverlapsView(in t, d.Colour.ResolveView)
+        || OverlapsView(in t, d.Extra.View) || OverlapsView(in t, d.Extra.ResolveView)
+        || OverlapsView(in t, d.Extra2.View) || OverlapsView(in t, d.Extra2.ResolveView)
+        || OverlapsView(in t, d.Extra3.View) || OverlapsView(in t, d.Extra3.ResolveView)
+        || OverlapsView(in t, d.ShadingRate)
+        || (!d.Depth.ReadOnly && OverlapsView(in t, d.Depth.View));
+
+    /// <summary>
+    /// True if <paramref name="t"/> overlaps the subresource box of <paramref name="view"/>.
+    /// </summary>
+    bool OverlapsView(in TouchedSubresource t, GpuView view)
+    {
+        if (view.IsNull) return false;
+
+        var m = _device.ViewMetaAt(view.Index);
+        if (m.TextureIndex != t.TextureIndex) return false;
+
+        return RangesOverlap(t.BaseLevel, t.Levels, m.BaseLevel, m.Levels)
+            && RangesOverlap(t.BaseLayer, t.Layers, m.BaseLayer, m.Layers);
+    }
+
+    /// <summary>
+    /// True if two [start, count) integer ranges overlap (a count of 0 means unbounded to the end of the image).
+    /// </summary>
+    static bool RangesOverlap(int startA, int countA, int startB, int countB)
+    {
+        int endA = countA <= 0 ? int.MaxValue : startA + countA;
+        int endB = countB <= 0 ? int.MaxValue : startB + countB;
+        return startA < endB && startB < endA;
+    }
+
+    /// <summary>
+    /// A colour attachment of <see cref="BeginRendering"/>: the target's view, load, clear, store/discard, and optional MSAA resolve.
+    /// </summary>
+    RenderingAttachmentInfo ColourAttachment(in RenderTarget t)
+    {
+        bool hasResolve = !t.ResolveView.IsNull;
+        var attachLayout = _device.ColorAttachmentLayout;
+        return new RenderingAttachmentInfo
+        {
+            SType = StructureType.RenderingAttachmentInfo,
+            ImageView = _device.ViewAt(t.View.Index),
+            ImageLayout = attachLayout,
+            LoadOp = GlConventions.VkLoadOp(t.Load),
+            StoreOp = t.Discard ? AttachmentStoreOp.DontCare : AttachmentStoreOp.Store,
+            ResolveMode = hasResolve ? ResolveModeFlags.AverageBit : ResolveModeFlags.None,
+            ResolveImageView = hasResolve ? _device.ViewAt(t.ResolveView.Index) : default,
+            ResolveImageLayout = hasResolve ? attachLayout : ImageLayout.Undefined,
+            ClearValue = new ClearValue(new ClearColorValue(t.Clear.R, t.Clear.G, t.Clear.B, t.Clear.A)),
+        };
+    }
 
     /// <inheritdoc/>
     public void EndRendering()
@@ -281,6 +446,7 @@ public sealed unsafe class CommandList : IGpuCommandList
         stats?.Rendering(this, before: true);
         _vk.CmdEndRendering(Handle);
         stats?.Rendering(this, before: false);
+        _inRendering = false;
     }
 
     /// <summary>
@@ -322,6 +488,7 @@ public sealed unsafe class CommandList : IGpuCommandList
             PInheritanceInfo = &inheritance,
         };
         VulkanException.Check(_vk.BeginCommandBuffer(Handle, &begin), "vkBeginCommandBuffer");
+        _isSecondary = true;
         Invalidate();
     }
 
@@ -501,6 +668,7 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// </summary>
     public void BindProgramResources(GpuProgram program, uint set, ReadOnlySpan<GpuBinding> bindings)
     {
+        bool transition = _device.OptimalLayouts && !_inRendering && !_isSecondary;
         var images = stackalloc DescriptorImageInfo[bindings.Length];
         var buffers = stackalloc DescriptorBufferInfo[bindings.Length];
         var writes = stackalloc WriteDescriptorSet[bindings.Length];
@@ -512,11 +680,25 @@ public sealed unsafe class CommandList : IGpuCommandList
             {
                 case GpuBindingKind.Sampled:
                 case GpuBindingKind.StorageImage:
+                {
+                    var layout = b.Kind == GpuBindingKind.Sampled
+                        ? _device.ReadLayout(_device.IsDepthView(b.Texture.View.Index))
+                        : ImageLayout.General;
+                    if (transition)
+                    {
+                        var access = b.Kind == GpuBindingKind.Sampled
+                            ? AccessFlags2.ShaderReadBit
+                            : AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit;
+                        PlanViewTransition(b.Texture.View, layout, PipelineStageFlags2.AllCommandsBit, access,
+                            recordTouched: b.Kind == GpuBindingKind.StorageImage);
+                    }
+
                     images[i] = new DescriptorImageInfo(_device.SamplerAt(b.Texture.Sampler.Index), _device.ViewAt(b.Texture.View.Index),
-                            ImageLayout.General);
+                        layout);
                     writes[i].DescriptorType = b.Kind == GpuBindingKind.Sampled ? DescriptorType.CombinedImageSampler : DescriptorType.StorageImage;
                     writes[i].PImageInfo = &images[i];
                     break;
+                }
                 case GpuBindingKind.UniformBuffer:
                     buffers[i] = new DescriptorBufferInfo(_device.BufferAt(b.Buffer.Buffer.Index), b.Buffer.Offset, b.Buffer.Size);
                     writes[i].DescriptorType = DescriptorType.UniformBuffer;
@@ -529,6 +711,8 @@ public sealed unsafe class CommandList : IGpuCommandList
                     break;
             }
         }
+        if (transition) GpuContext.FlushBarriers(_vk, Handle, _barriers);
+
         var vp = _ctx.Shaders.Backend(program);
         var point = vp.ComputeCode is not null ? PipelineBindPoint.Compute : PipelineBindPoint.Graphics;
 
@@ -674,11 +858,20 @@ public sealed unsafe class CommandList : IGpuCommandList
 
     /// <summary>
     /// (Added for the Meitou water's ocean.) Copies tightly packed texels from <paramref name="src"/> at <paramref name="offset"/> over a whole level
-    /// and layer of <paramref name="dst"/> (GENERAL layout). The caller orders it against the writes before and the reads after.
+    /// and layer of <paramref name="dst"/>. The caller orders it against the writes before and the reads after.
     /// </summary>
     public unsafe void CopyTextureToBuffer(GpuTexture src, int level, int layer, in PixelRect region, GpuBuffer dst, ulong offset)
     {
         _ctx.Uploads.Flush(Handle);
+        var srcLayout = _device.TransferSrcLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, level, 1, layer, 1, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, level, 1, layer, 1);
+        }
+
         var copy = new BufferImageCopy
         {
             BufferOffset = offset,
@@ -686,13 +879,26 @@ public sealed unsafe class CommandList : IGpuCommandList
             ImageOffset = new Offset3D(region.X, region.Y, 0),
             ImageExtent = new Extent3D(region.Width, region.Height, 1),
         };
-        _vk.CmdCopyImageToBuffer(Handle, _device.NativeImage(src), ImageLayout.General, _device.BufferAt(dst.Index), 1, &copy);
+        _vk.CmdCopyImageToBuffer(Handle, _device.NativeImage(src), srcLayout, _device.BufferAt(dst.Index), 1, &copy);
     }
 
     /// <inheritdoc/>
     public unsafe void CopyTextureRegion(GpuTexture src, int srcLayer, GpuTexture dst, int dstLayer, in PixelRect region)
     {
         _ctx.Uploads.Flush(Handle);
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, 0, 1, srcLayer, 1, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, 0, 1, dstLayer, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, 0, 1, srcLayer, 1);
+            _ctx.RecordTouched(this, dst, 0, 1, dstLayer, 1);
+        }
+
         var copy = new ImageCopy
         {
             SrcSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(src.Desc), 0, (uint)srcLayer, 1),
@@ -701,19 +907,28 @@ public sealed unsafe class CommandList : IGpuCommandList
             DstOffset = new Offset3D(region.X, region.Y, 0),
             Extent = new Extent3D(region.Width, region.Height, 1),
         };
-        _vk.CmdCopyImage(Handle, _device.NativeImage(src), ImageLayout.General, _device.NativeImage(dst), ImageLayout.General, 1, &copy);
+        _vk.CmdCopyImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, 1, &copy);
     }
 
     /// <inheritdoc/>
     public void CopyBufferToImage(GpuBuffer src, ulong offset, GpuTexture dst, int level, int layer)
     {
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(dst.Index, level, 1, layer, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, dst, level, 1, layer, 1);
+        }
+
         var copy = new BufferImageCopy
         {
             BufferOffset = offset,
             ImageSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(dst.Desc), (uint)level, (uint)layer, 1),
             ImageExtent = new Extent3D((uint)Math.Max(dst.Desc.Width >> level, 1), (uint)Math.Max(dst.Desc.Height >> level, 1), 1),
         };
-        _vk.CmdCopyBufferToImage(Handle, _device.BufferAt(src.Index), _device.NativeImage(dst), ImageLayout.General, 1, &copy);
+        _vk.CmdCopyBufferToImage(Handle, _device.BufferAt(src.Index), _device.NativeImage(dst), dstLayout, 1, &copy);
     }
 
     /// <inheritdoc/>
@@ -727,6 +942,19 @@ public sealed unsafe class CommandList : IGpuCommandList
 
         _ctx.Uploads.Flush(Handle);
         int levels = Math.Min(src.Desc.Levels, dst.Desc.Levels);
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, 0, levels, srcFirstLayer, layerCount, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, 0, levels, dstFirstLayer, layerCount, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, 0, levels, srcFirstLayer, layerCount);
+            _ctx.RecordTouched(this, dst, 0, levels, dstFirstLayer, layerCount);
+        }
+
         var aspect = GlConventions.VkAspect(src.Desc);
         var regions = stackalloc ImageCopy[levels];
         for (int level = 0; level < levels; level++)
@@ -738,7 +966,7 @@ public sealed unsafe class CommandList : IGpuCommandList
                 Extent = new Extent3D((uint)Math.Max(src.Desc.Width >> level, 1), (uint)Math.Max(src.Desc.Height >> level, 1), 1),
             };
         }
-        _vk.CmdCopyImage(Handle, _device.NativeImage(src), ImageLayout.General, _device.NativeImage(dst), ImageLayout.General, (uint)levels,
+        _vk.CmdCopyImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, (uint)levels,
             regions);
         Uploader.TransferBarrier(_vk, Handle);
     }
@@ -747,6 +975,19 @@ public sealed unsafe class CommandList : IGpuCommandList
     public unsafe void CopyTextureMips(GpuTexture src, int srcBaseLevel, GpuTexture dst, int dstBaseLevel, int levelCount)
     {
         _ctx.Uploads.Flush(Handle);
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, srcBaseLevel, levelCount, 0, 1, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, dstBaseLevel, levelCount, 0, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, srcBaseLevel, levelCount, 0, 1);
+            _ctx.RecordTouched(this, dst, dstBaseLevel, levelCount, 0, 1);
+        }
+
         var aspect = GlConventions.VkAspect(src.Desc);
         var regions = stackalloc ImageCopy[levelCount];
         for (int i = 0; i < levelCount; i++)
@@ -759,7 +1000,7 @@ public sealed unsafe class CommandList : IGpuCommandList
                 Extent = new Extent3D((uint)Math.Max(dst.Desc.Width >> dl, 1), (uint)Math.Max(dst.Desc.Height >> dl, 1), 1),
             };
         }
-        _vk.CmdCopyImage(Handle, _device.NativeImage(src), ImageLayout.General, _device.NativeImage(dst), ImageLayout.General, (uint)levelCount,
+        _vk.CmdCopyImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, (uint)levelCount,
             regions);
         Uploader.TransferBarrier(_vk, Handle);
     }
@@ -769,13 +1010,26 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// </summary>
     public void Resolve(GpuTexture src, GpuTexture dst)
     {
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, 0, 1, 0, 1, srcLayout,
+                PipelineStageFlags2.ResolveBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, 0, 1, 0, 1, dstLayout,
+                PipelineStageFlags2.ResolveBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, 0, 1, 0, 1);
+            _ctx.RecordTouched(this, dst, 0, 1, 0, 1);
+        }
+
         var region = new ImageResolve
         {
             SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
             DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
             Extent = new Extent3D((uint)src.Desc.Width, (uint)src.Desc.Height, 1),
         };
-        _vk.CmdResolveImage(Handle, _device.NativeImage(src), ImageLayout.General, _device.NativeImage(dst), ImageLayout.General, 1, &region);
+        _vk.CmdResolveImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, 1, &region);
     }
 
     /// <summary>
@@ -798,6 +1052,19 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// </summary>
     public void Blit(GpuTexture src, GpuTexture dst, TextureMinFilter filter)
     {
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, 0, 1, 0, 1, srcLayout,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, 0, 1, 0, 1, dstLayout,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, 0, 1, 0, 1);
+            _ctx.RecordTouched(this, dst, 0, 1, 0, 1);
+        }
+
         var blit = new ImageBlit
         {
             SrcSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(src.Desc), 0, 0, 1),
@@ -805,19 +1072,58 @@ public sealed unsafe class CommandList : IGpuCommandList
         };
         blit.SrcOffsets[1] = new Offset3D(src.Desc.Width, src.Desc.Height, 1);
         blit.DstOffsets[1] = new Offset3D(dst.Desc.Width, dst.Desc.Height, 1);
-        _vk.CmdBlitImage(Handle, _device.NativeImage(src), ImageLayout.General, _device.NativeImage(dst), ImageLayout.General, 1, &blit,
+        _vk.CmdBlitImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, 1, &blit,
             GlConventions.VkFilter(filter));
     }
 
     /// <summary>
-    /// (Added in phase 8 stage 1, terrain.) Fills levels 1 and up of a colour texture from level 0, all layers, exactly as VkGl's
-    /// <c>GenerateMipmap</c>: a full barrier, then per level a transfer barrier and a linear blit from the level above (GENERAL layout), then a
-    /// full barrier. Outside any rendering.
+    /// (Added in phase 8 stage 1, terrain.) Fills levels 1 and up of a colour texture from level 0, all layers, using optimal mipmap-chain
+    /// transitions when <see cref="VulkanDevice.OptimalLayouts"/> is active. Outside any rendering.
     /// </summary>
     public void GenerateMips(GpuTexture t)
     {
         var d = t.Desc;
         if (d.Levels < 2) return;
+
+        if (_device.OptimalLayouts)
+        {
+            _ctx.Uploads.Flush(Handle);
+            var img = _device.NativeImage(t);
+            uint layers = (uint)(d.Kind == TextureKind.Cube ? 6 * Math.Max(d.Layers, 1) : d.Layers);
+            _device.PlanTransition(t.Index, 0, 1, 0, (int)layers, ImageLayout.TransferSrcOptimal,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(t.Index, 1, d.Levels - 1, 0, (int)layers, ImageLayout.TransferDstOptimal,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+
+            for (int level = 1; level < d.Levels; level++)
+            {
+                var blit = new ImageBlit
+                {
+                    SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level - 1, 0, layers),
+                    DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level, 0, layers),
+                };
+                blit.SrcOffsets[1] = new Offset3D(Math.Max(d.Width >> (level - 1), 1), Math.Max(d.Height >> (level - 1), 1), 1);
+                blit.DstOffsets[1] = new Offset3D(Math.Max(d.Width >> level, 1), Math.Max(d.Height >> level, 1), 1);
+                _vk.CmdBlitImage(Handle, img, ImageLayout.TransferSrcOptimal, img, ImageLayout.TransferDstOptimal, 1, &blit, Filter.Linear);
+
+                if (level + 1 < d.Levels)
+                {
+                    _device.PlanTransition(t.Index, level, 1, 0, (int)layers, ImageLayout.TransferSrcOptimal,
+                        PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, _barriers);
+                    GpuContext.FlushBarriers(_vk, Handle, _barriers);
+                }
+            }
+
+            bool sampled = d.Use.HasFlag(TextureUse.Sampled);
+            var finalLayout = sampled ? _device.ReadLayout(d) : ImageLayout.General;
+            var finalAccess = sampled ? AccessFlags2.ShaderReadBit : AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+            _device.PlanTransition(t.Index, 0, d.Levels, 0, (int)layers, finalLayout,
+                PipelineStageFlags2.AllCommandsBit, finalAccess, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            return;
+        }
+
         Barrier(BarrierBatch.Full);
         var transfer = new BarrierBatch
         {
@@ -826,14 +1132,14 @@ public sealed unsafe class CommandList : IGpuCommandList
             DstStages = PipelineStageFlags2.TransferBit,
             DstAccess = AccessFlags2.TransferReadBit,
         };
-        uint layers = (uint)(d.Kind == TextureKind.Cube ? 6 * Math.Max(d.Layers, 1) : d.Layers);
+        uint allLayers = (uint)(d.Kind == TextureKind.Cube ? 6 * Math.Max(d.Layers, 1) : d.Layers);
         for (int level = 1; level < d.Levels; level++)
         {
             Barrier(transfer);
             var blit = new ImageBlit
             {
-                SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level - 1, 0, layers),
-                DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level, 0, layers),
+                SrcSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level - 1, 0, allLayers),
+                DstSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, (uint)level, 0, allLayers),
             };
             blit.SrcOffsets[1] = new Offset3D(Math.Max(d.Width >> (level - 1), 1), Math.Max(d.Height >> (level - 1), 1), 1);
             blit.DstOffsets[1] = new Offset3D(Math.Max(d.Width >> level, 1), Math.Max(d.Height >> level, 1), 1);
@@ -852,6 +1158,19 @@ public sealed unsafe class CommandList : IGpuCommandList
         _ctx.Uploads.Flush(Handle);
         var d = texture.Desc;
         uint layers = (uint)(d.Kind == TextureKind.Cube ? 6 * Math.Max(d.Layers, 1) : d.Layers);
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(texture.Index, srcLevel, 1, 0, (int)layers, srcLayout,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(texture.Index, dstLevel, 1, 0, (int)layers, dstLayout,
+                PipelineStageFlags2.BlitBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, texture, srcLevel, 1, 0, (int)layers);
+            _ctx.RecordTouched(this, texture, dstLevel, 1, 0, (int)layers);
+        }
+
         var blit = new ImageBlit
         {
             SrcSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(d), (uint)srcLevel, 0, layers),
@@ -859,8 +1178,93 @@ public sealed unsafe class CommandList : IGpuCommandList
         };
         blit.SrcOffsets[1] = new Offset3D(Math.Max(d.Width >> srcLevel, 1), Math.Max(d.Height >> srcLevel, 1), 1);
         blit.DstOffsets[1] = new Offset3D(Math.Max(d.Width >> dstLevel, 1), Math.Max(d.Height >> dstLevel, 1), 1);
-        _vk.CmdBlitImage(Handle, _device.NativeImage(texture), ImageLayout.General, _device.NativeImage(texture), ImageLayout.General, 1, &blit,
+        _vk.CmdBlitImage(Handle, _device.NativeImage(texture), srcLayout, _device.NativeImage(texture), dstLayout, 1, &blit,
             GlConventions.VkFilter(filter));
+    }
+
+    /// <summary>
+    /// Transitions <paramref name="texture"/> (or a subresource box) to <paramref name="layout"/> if different from its tracked layout.
+    /// </summary>
+    internal void TransitionLayout(GpuTexture texture, ImageLayout layout, PipelineStageFlags2 dstStage, AccessFlags2 dstAccess,
+        bool recordTouched = true, int baseLevel = 0, int levels = 0, int baseLayer = 0, int layers = 0)
+    {
+        if (!_device.OptimalLayouts) return;
+
+        _device.PlanTransition(texture.Index, baseLevel, levels, baseLayer, layers, layout, dstStage, dstAccess, _barriers);
+        GpuContext.FlushBarriers(_vk, Handle, _barriers);
+        if (recordTouched) _ctx.RecordTouched(this, texture, baseLevel, levels, baseLayer, layers);
+    }
+
+    /// <summary>
+    /// Transitions <paramref name="texture"/> (or a subresource box) to its active read layout for shader sampling.
+    /// </summary>
+    internal void TransitionToRead(GpuTexture texture, int baseLevel = 0, int levels = 0, int baseLayer = 0, int layers = 0) =>
+        TransitionLayout(texture, _device.ReadLayout(texture.Desc), PipelineStageFlags2.AllCommandsBit,
+            AccessFlags2.ShaderReadBit, recordTouched: false, baseLevel, levels, baseLayer, layers);
+
+    /// <summary>
+    /// Transitions the subresource range of <paramref name="view"/> to its active read layout for shader sampling.
+    /// </summary>
+    internal void TransitionViewToRead(GpuView view)
+    {
+        if (!_device.OptimalLayouts || view.IsNull) return;
+
+        PlanViewTransition(view, _device.ReadLayout(_device.IsDepthView(view.Index)), PipelineStageFlags2.AllCommandsBit,
+            AccessFlags2.ShaderReadBit, recordTouched: false);
+        GpuContext.FlushBarriers(_vk, Handle, _barriers);
+    }
+
+    /// <summary>
+    /// Copies a full subresource image slice from <paramref name="src"/> to <paramref name="dst"/> with tracked layout transitions.
+    /// </summary>
+    internal void CopyTexture(GpuTexture src, GpuTexture dst, int srcLevel = 0, int dstLevel = 0, int srcLayer = 0, int dstLayer = 0)
+    {
+        _ctx.Uploads.Flush(Handle);
+        var srcLayout = _device.TransferSrcLayout;
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(src.Index, srcLevel, 1, srcLayer, 1, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, _barriers);
+            _device.PlanTransition(dst.Index, dstLevel, 1, dstLayer, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, src, srcLevel, 1, srcLayer, 1);
+            _ctx.RecordTouched(this, dst, dstLevel, 1, dstLayer, 1);
+        }
+
+        var region = new ImageCopy
+        {
+            SrcSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(src.Desc), (uint)srcLevel, (uint)srcLayer, 1),
+            DstSubresource = new ImageSubresourceLayers(GlConventions.VkAspect(dst.Desc), (uint)dstLevel, (uint)dstLayer, 1),
+            Extent = new Extent3D(
+                (uint)Math.Min(Math.Max(src.Desc.Width >> srcLevel, 1), Math.Max(dst.Desc.Width >> dstLevel, 1)),
+                (uint)Math.Min(Math.Max(src.Desc.Height >> srcLevel, 1), Math.Max(dst.Desc.Height >> dstLevel, 1)),
+                1),
+        };
+        _vk.CmdCopyImage(Handle, _device.NativeImage(src), srcLayout, _device.NativeImage(dst), dstLayout, 1, &region);
+    }
+
+    /// <summary>
+    /// Clears a colour texture range using <c>vkCmdClearColorImage</c> with tracked <see cref="VulkanDevice.TransferDstLayout"/>.
+    /// </summary>
+    internal void ClearColorImage(GpuTexture target, in ClearColorValue color, int baseLevel = 0, int levels = 0, int baseLayer = 0, int layers = 0)
+    {
+        var dstLayout = _device.TransferDstLayout;
+        if (_device.OptimalLayouts)
+        {
+            _device.PlanTransition(target.Index, baseLevel, levels, baseLayer, layers, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, _barriers);
+            GpuContext.FlushBarriers(_vk, Handle, _barriers);
+            _ctx.RecordTouched(this, target, baseLevel, levels, baseLayer, layers);
+        }
+
+        int totalLayers = target.Desc.Kind == TextureKind.Cube ? 6 * Math.Max(target.Desc.Layers, 1) : Math.Max(target.Desc.Layers, 1);
+        uint mipCount = levels <= 0 ? (uint)(target.Desc.Levels - baseLevel) : (uint)levels;
+        uint layerCount = layers <= 0 ? (uint)(totalLayers - baseLayer) : (uint)layers;
+        var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, (uint)baseLevel, mipCount, (uint)baseLayer, layerCount);
+        fixed (ClearColorValue* pColor = &color)
+            _vk.CmdClearColorImage(Handle, _device.NativeImage(target), dstLayout, pColor, 1, &range);
     }
 
     #endregion

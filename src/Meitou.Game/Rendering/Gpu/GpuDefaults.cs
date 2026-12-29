@@ -123,22 +123,25 @@ public sealed unsafe class GpuDefaults : IDisposable
     }
 
     /// <summary>
-    /// Moves the new image to GENERAL and clears it: 1 for a depth stand-in, (0, 0, 0, 1) for colour or the integer kinds.
+    /// Moves the new image to transfer destination, clears it (1 for depth stand-ins, (0, 0, 0, 1) for colour/integer kinds), then transitions
+    /// to the active read layout.
     /// </summary>
     void ClearImage(ImageAllocation image, ScalarKind kind, bool depth, int layers)
     {
         var vk = _device.Vk;
         var cb = _device.BeginImmediate();
+        var clearLayout = _device.TransferDstLayout;
+        var readLayout = _device.ReadLayout(false);   // dummy images have Sampled | TransferDst only (no DepthStencilAttachmentBit)
         var range = new ImageSubresourceRange(depth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit, 0, 1, 0, (uint)layers);
         var barrier = new ImageMemoryBarrier2
         {
             SType = StructureType.ImageMemoryBarrier2,
             SrcStageMask = PipelineStageFlags2.None,
             SrcAccessMask = AccessFlags2.None,
-            DstStageMask = PipelineStageFlags2.AllCommandsBit,
-            DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
+            DstStageMask = PipelineStageFlags2.TransferBit,
+            DstAccessMask = AccessFlags2.TransferWriteBit,
             OldLayout = ImageLayout.Undefined,
-            NewLayout = ImageLayout.General,
+            NewLayout = clearLayout,
             SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
             DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
             Image = image.Image,
@@ -150,12 +153,23 @@ public sealed unsafe class GpuDefaults : IDisposable
         if (depth)
         {
             var value = new ClearDepthStencilValue(1, 0);   // shadow samplers only (conventional maps): 1 is "lit"; not DepthConvention.Clear
-            vk.CmdClearDepthStencilImage(cb, image.Image, ImageLayout.General, &value, 1, &range);
+            vk.CmdClearDepthStencilImage(cb, image.Image, clearLayout, &value, 1, &range);
         }
         else
         {
             var value = ClearColorOf(kind);
-            vk.CmdClearColorImage(cb, image.Image, ImageLayout.General, &value, 1, &range);
+            vk.CmdClearColorImage(cb, image.Image, clearLayout, &value, 1, &range);
+        }
+
+        if (clearLayout != readLayout)
+        {
+            barrier.SrcStageMask = PipelineStageFlags2.TransferBit;
+            barrier.SrcAccessMask = AccessFlags2.TransferWriteBit;
+            barrier.DstStageMask = PipelineStageFlags2.AllCommandsBit;
+            barrier.DstAccessMask = AccessFlags2.ShaderReadBit;
+            barrier.OldLayout = clearLayout;
+            barrier.NewLayout = readLayout;
+            vk.CmdPipelineBarrier2(cb, &dep);
         }
 
         _device.EndImmediate(cb);

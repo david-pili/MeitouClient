@@ -303,9 +303,11 @@ sealed unsafe class TracedSunPass : IDisposable
     /// </summary>
     void BindQuarter(CommandList cmd, GiScene scene, in TracedSunTargets t, in Transient constants, GpuTexture output)
     {
-        var depth = Sampled(t.Depth);
-        var surface = Sampled(t.Surface);
-        var term = Sampled(t.Term);
+        var depth = Sampled(cmd, t.Depth);
+        var surface = Sampled(cmd, t.Surface);
+        var term = Sampled(cmd, t.Term);
+        cmd.TransitionLayout(output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(output.View().Index), ImageLayout.General);
         var top = scene.Top!.Handle;
         var asWrite = new WriteDescriptorSetAccelerationStructureKHR
@@ -343,11 +345,13 @@ sealed unsafe class TracedSunPass : IDisposable
     /// </summary>
     void BindFillClassify(CommandList cmd, in TracedSunTargets t, in Transient constants, GpuTexture output, GpuTexture quarter)
     {
-        var depth = Sampled(t.Depth);
-        var surface = Sampled(t.Surface);
-        var term = Sampled(t.Term);
+        var depth = Sampled(cmd, t.Depth);
+        var surface = Sampled(cmd, t.Surface);
+        var term = Sampled(cmd, t.Term);
+        cmd.TransitionLayout(output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(output.View().Index), ImageLayout.General);
-        var found = Sampled(quarter);
+        var found = Sampled(cmd, quarter);
         var uniform = new DescriptorBufferInfo(_ctx.Device.BufferAt(constants.Handle.Index), constants.Offset, (ulong)sizeof(Params));
         var ctrl = new DescriptorBufferInfo(_ctx.Device.BufferAt(_control.Handle.Index), 0, _control.Size);
         var work = new DescriptorBufferInfo(_ctx.Device.BufferAt(_work!.Handle.Index), 0, _work.Size);
@@ -369,8 +373,10 @@ sealed unsafe class TracedSunPass : IDisposable
     /// </summary>
     void BindTrace(CommandList cmd, GpuProgram program, GiScene scene, in TracedSunTargets t, in Transient constants, GpuTexture output)
     {
-        var depth = Sampled(t.Depth);
-        var surface = Sampled(t.Surface);
+        var depth = Sampled(cmd, t.Depth);
+        var surface = Sampled(cmd, t.Surface);
+        cmd.TransitionLayout(output, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(output.View().Index), ImageLayout.General);
         var top = scene.Top!.Handle;
         var asWrite = new WriteDescriptorSetAccelerationStructureKHR
@@ -407,10 +413,14 @@ sealed unsafe class TracedSunPass : IDisposable
     }
 
     /// <summary>
-    /// A texture read through the nearest sampler.
+    /// A texture read through the nearest sampler in its active read layout.
     /// </summary>
-    DescriptorImageInfo Sampled(GpuTexture texture) =>
-        new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index), ImageLayout.General);
+    DescriptorImageInfo Sampled(CommandList cmd, GpuTexture texture)
+    {
+        cmd.TransitionToRead(texture);
+        return new(_ctx.Device.SamplerAt(_sampler.Index), _ctx.Device.ViewAt(texture.View().Index),
+            _ctx.Device.ReadLayout(texture.Desc));
+    }
 
     /// <summary>
     /// An image's descriptor write at <paramref name="binding"/>.

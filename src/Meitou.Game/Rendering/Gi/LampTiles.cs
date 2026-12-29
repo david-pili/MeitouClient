@@ -99,10 +99,33 @@ sealed unsafe class LampTiles : IDisposable
         var use = TextureUse.Storage | TextureUse.Sampled | TextureUse.TransferDst | TextureUse.TransferSrc;
         var cmd = _ctx.Device.BeginImmediate();
         var atlas = _ctx.CreateTexture(new TextureDesc(InternalFormat.R16, size, size, Use: use, Name: "lamp tiles"), cmd);
+        var barriers = new List<ImageMemoryBarrier2>(2);
+        var dstLayout = _ctx.Device.TransferDstLayout;
+        if (_ctx.Device.OptimalLayouts)
+        {
+            _ctx.Device.PlanTransition(atlas.Index, 0, 1, 0, 1, dstLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferWriteBit, barriers);
+            GpuContext.FlushBarriers(_ctx.Device.Vk, cmd, barriers);
+        }
+
         var clear = new ClearColorValue(1f, 1f, 1f, 1f);
         var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
-        _ctx.Device.Vk.CmdClearColorImage(cmd, _ctx.Device.NativeImage(atlas), ImageLayout.General, &clear, 1, &range);
-        if (from is not null) CopyCorner(cmd, from, atlas);
+        _ctx.Device.Vk.CmdClearColorImage(cmd, _ctx.Device.NativeImage(atlas), dstLayout, &clear, 1, &range);
+        if (from is not null) CopyCorner(cmd, from, atlas, barriers);
+        if (_ctx.Device.OptimalLayouts)
+        {
+            var readLayout = _ctx.Device.ReadLayout(false);
+            _ctx.Device.PlanTransition(atlas.Index, 0, 1, 0, 1, readLayout,
+                PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, barriers);
+            if (from is not null)
+            {
+                _ctx.Device.PlanTransition(from.Index, 0, 1, 0, 1, readLayout,
+                    PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, barriers);
+            }
+
+            GpuContext.FlushBarriers(_ctx.Device.Vk, cmd, barriers);
+        }
+
         _ctx.Device.EndImmediate(cmd);
 
         return atlas;
@@ -111,14 +134,23 @@ sealed unsafe class LampTiles : IDisposable
     /// <summary>
     /// <paramref name="from"/>'s texels into the same places of <paramref name="to"/>, after the clear before it.
     /// </summary>
-    void CopyCorner(CommandBuffer cmd, GpuTexture from, GpuTexture to)
+    void CopyCorner(CommandBuffer cmd, GpuTexture from, GpuTexture to, List<ImageMemoryBarrier2> barriers)
     {
         var after = AccessFlags.TransferWriteBit | AccessFlags.TransferReadBit;
         var barrier = new MemoryBarrier(StructureType.MemoryBarrier, null, AccessFlags.TransferWriteBit, after);
         _ctx.Device.Vk.CmdPipelineBarrier(cmd, PipelineStageFlags.TransferBit, PipelineStageFlags.TransferBit, 0, 1, &barrier, 0, null, 0, null);
+        var srcLayout = _ctx.Device.TransferSrcLayout;
+        var dstLayout = _ctx.Device.TransferDstLayout;
+        if (_ctx.Device.OptimalLayouts)
+        {
+            _ctx.Device.PlanTransition(from.Index, 0, 1, 0, 1, srcLayout,
+                PipelineStageFlags2.TransferBit, AccessFlags2.TransferReadBit, barriers);
+            GpuContext.FlushBarriers(_ctx.Device.Vk, cmd, barriers);
+        }
+
         var layers = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1);
         var region = new ImageCopy(layers, default, layers, default, new Extent3D((uint)from.Desc.Width, (uint)from.Desc.Height, 1));
-        _ctx.Device.Vk.CmdCopyImage(cmd, _ctx.Device.NativeImage(from), ImageLayout.General, _ctx.Device.NativeImage(to), ImageLayout.General, 1,
+        _ctx.Device.Vk.CmdCopyImage(cmd, _ctx.Device.NativeImage(from), srcLayout, _ctx.Device.NativeImage(to), dstLayout, 1,
             &region);
     }
 
@@ -850,6 +882,8 @@ sealed unsafe class LampTiles : IDisposable
     /// </summary>
     void Push(CommandList cmd, GiScene scene, Transient constants, ulong bytes)
     {
+        cmd.TransitionLayout(_atlas, ImageLayout.General, PipelineStageFlags2.ComputeShaderBit,
+            AccessFlags2.ShaderStorageReadBit | AccessFlags2.ShaderStorageWriteBit, recordTouched: true);
         var storage = new DescriptorImageInfo(default, _ctx.Device.ViewAt(_atlas.View().Index), ImageLayout.General);
         var top = scene.Top!.Handle;
         var asWrite = new WriteDescriptorSetAccelerationStructureKHR

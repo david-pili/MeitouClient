@@ -744,5 +744,16 @@ upside down, so depth rectangles must be mirrored in Y.
 named swamp screenshot test; DLSS/FSR outputs require baseline-noise comparison. Other layer,
 mask, half-resolution and fog-rate changes are not blanket pixel-parity claims. Compare still
 and moving views at matched time/weather/upscaler. [bench.md](bench.md).
+**Verified** folded reflection MSAA resolve (`MEITOU_FOLD_REFLECT_RESOLVE=1`, default, RADV GFX1201 / RX 9070 XT, Mesa `26.3.3`, `LLVM 23.1.8`):
+`0` sync/layout validation errors (`VK_LAYER_KHRONOS_validation`), `0.023%` over 12/255 (`mean 0.2233`, max `28`, within TAA/water-animation run
+variance) vs `MEITOU_FOLD_REFLECT_RESOLVE=0` on `swamp` TAA, and neutral 3x ABBA (`-0.49%` 1440p / `+0.26%` 4K `frame`, `-0.07%` / `-0.17%` `gpu:total`).
+**Verified** (`VK_LAYER_KHRONOS_validation`, RADV GFX1201 / RX 9070 XT, Mesa `26.3.3`, `LLVM 23.1.8`): `VK_KHR_unified_image_layouts`
+(`MEITOU_OPTIMAL_LAYOUTS=unified`, default with `general` fallback) and explicit optimal transitions (`optimal`) produce `0` sync/layout
+validation errors and `0.000%`–`0.021%` over 12/255 (`mean 0.0765`–`0.1402`) vs `general` on `swamp` TAA. **Observed** (same GPU/driver, 3x ABBA):
+steady-state performance is neutral within `gpu:gi` run-to-run variance (`unified` vs `general`: `+0.78%` `swamp` 4K, `-2.03%` `hub` 4K; `optimal`
+vs `general`: `+0.99%` `swamp` 4K, `-0.25%` `hub` 4K; `reflection`/`terrain`/`post` within `±0.01 ms`). Under `optimal`, FFX (`FfxUpscaleContext`,
+`FrameGeneration`) uses `GENERAL`, NGX (`NgxDlssUpscaler`) expects sampled inputs in read layout and `Output` in `GENERAL`, Streamline
+(`StreamlineTypes.Resource`) passes the tracked `CurrentLayout`, and sampled-only depth stand-ins (`GpuDefaults` without `DepthTarget`) stay in
+`SHADER_READ_ONLY_OPTIMAL`.
 **Limits:** screen-space information, temporal disocclusion, coarse fog shading,
 and lost GI specular occlusion on resolved surfaces without `ssr`; see feature docs for uncertainty.
