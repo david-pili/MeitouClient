@@ -555,6 +555,11 @@ public sealed unsafe partial class TerrainDecalRenderer
     GpuPipeline? _surfacePipeline;
 
     /// <summary>
+    /// Scene colour format for which <see cref="WarmSurfacePipeline"/> last warmed the surface decal pipeline.
+    /// </summary>
+    InternalFormat _surfaceWarmedFormat;
+
+    /// <summary>
     /// The scene depth the last draw read, and the copy of the depth the terrain alone left.
     /// </summary>
     GpuTexture? _surfaceDepth, _terrainDepth;
@@ -1293,6 +1298,22 @@ public sealed unsafe partial class TerrainDecalRenderer
         if (_surfaceDepthIndex != uint.MaxValue) _gpu.Bindless.Free(BindlessKind.Texture2D, _surfaceDepthIndex);
         _surfaceDepthIndex = _gpu.Bindless.Register(BindlessKind.Texture2D, new SampledTexture(NearestSampler(), depth.View()));
         _surfaceDepth = depth;
+    }
+
+    /// <summary>
+    /// Pre-builds the screen-space blood surface decal pipeline on <paramref name="sceneColourFormat"/> ahead of the first combat splash or
+    /// footprint.
+    /// </summary>
+    internal void WarmSurfacePipeline(InternalFormat sceneColourFormat)
+    {
+        if (_surfaceWarmedFormat == sceneColourFormat) return;
+
+        _surfaceWarmedFormat = sceneColourFormat;
+        var program = _surfaceProgram ??= _frame.Program(SurfaceVertex, SurfaceFragment, "blood surfaces");
+        var formats = new AttachmentFormats(sceneColourFormat, InternalFormat.None, 1);
+        var state = DrawState.For(formats, _gpu.DepthClamp, blend: Multiply, mask: DrawState.Rgb);
+        var pipeline = _gpu.Pipelines.Get(state.Pipeline(program, SurfaceRows, PrimitiveType.TriangleStrip, formats, "blood surfaces"));
+        _surfacePipeline ??= pipeline;
     }
 
     /// <summary>

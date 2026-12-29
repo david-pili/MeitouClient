@@ -644,6 +644,22 @@ public sealed unsafe partial class TerrainDecalRenderer : IDisposable
     }
 
     /// <summary>
+    /// Pre-builds the blood decal pipeline on <see cref="InternalFormat.Rgba8"/> and the blood surface decal pipeline on
+    /// <paramref name="sceneColourFormat"/> ahead of the first drawn decal or combat splash.
+    /// </summary>
+    internal void WarmPipeline(InternalFormat sceneColourFormat)
+    {
+        if (_pipeline is null)
+        {
+            var formats = new AttachmentFormats(InternalFormat.Rgba8, InternalFormat.None, 1);
+            var state = DrawState.For(formats, _gpu.DepthClamp, blend: Blend);
+            _pipeline = _gpu.Pipelines.Get(state.Pipeline(_program, Rows, PrimitiveType.TriangleStrip, formats, "terrain decals"));
+        }
+
+        WarmSurfacePipeline(sceneColourFormat);
+    }
+
+    /// <summary>
     /// The linear, edge-clamped sampler the colour shader reads the layers with.
     /// </summary>
     GpuSampler Linear() => _gpu.Samplers.Get(SamplerDesc.Clamped(TextureMinFilter.Linear, TextureMagFilter.Linear));

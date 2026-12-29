@@ -101,6 +101,27 @@ sealed class LateParticles(PostProcess post)
     long _lastUsedMs;
 
     /// <summary>
+    /// Picture format for which <see cref="Warm"/> last pre-built the filter and apply pipelines.
+    /// </summary>
+    InternalFormat _warmedFormat;
+
+    /// <summary>
+    /// Pre-builds both the late-particle filter (<c>Rgba16F</c>) and apply (<c>Rgba16F</c> and <paramref name="pictureFormat"/>) pipelines ahead
+    /// of the first upscaled low-resolution particle frame.
+    /// </summary>
+    internal void Warm(InternalFormat pictureFormat)
+    {
+        if (_warmedFormat == pictureFormat) return;
+
+        _warmedFormat = pictureFormat;
+        var filter = _lateParticles ??= new LateParticlesPass(post.Gpu);
+        post.WarmPass(filter.P, InternalFormat.Rgba16F, PostProcess.PassState);
+        var apply = _lateParticlesApply ??= new LateParticlesApplyPass(post.Gpu);
+        post.WarmPass(apply.P, InternalFormat.Rgba16F, PostProcess.ParticleLowState);
+        if (pictureFormat != InternalFormat.Rgba16F) post.WarmPass(apply.P, pictureFormat, PostProcess.ParticleLowState);
+    }
+
+    /// <summary>
     /// The low-resolution particles kept for after the vendor upscaler (<paramref name="half"/> and <paramref name="quarter"/>), both sizes through
     /// the filter, over its output <paramref name="target"/> (<paramref name="reset"/>: no history).
     /// </summary>

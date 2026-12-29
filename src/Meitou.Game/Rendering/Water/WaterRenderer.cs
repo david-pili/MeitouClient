@@ -4425,6 +4425,47 @@ public sealed unsafe class WaterRenderer : IDisposable
     static readonly BlendState AlphaBlend = new(true, BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
 
     /// <summary>
+    /// Formats and water switches for which <see cref="WarmPipeline"/> last pre-built surface and underwater pipelines.
+    /// </summary>
+    (AttachmentFormats Shaded, AttachmentFormats Plain, bool Meitou, MeitouKey Key, bool Underwater)? _warmed;
+
+    /// <summary>
+    /// Pre-builds the graphics pipelines for water surface and underwater passes on <paramref name="shadedTargets"/> and
+    /// <paramref name="plainTargets"/> ahead of first use.
+    /// </summary>
+    internal void WarmPipeline(PassTargets shadedTargets, PassTargets plainTargets)
+    {
+        bool meitouWater = Meitou && _meitouReady;
+        var key = meitouWater ? CurrentMeitouKey() : default;
+        var stateKey = (shadedTargets.Formats, plainTargets.Formats, meitouWater, key, WaterFeatures.Underwater);
+        if (_warmed == stateKey) return;
+
+        _warmed = stateKey;
+        WarmSurface(_faithful, shadedTargets, "water");
+        if (shadedTargets.Formats != plainTargets.Formats) WarmSurface(_faithful, plainTargets, "water");
+
+        if (!meitouWater) return;
+
+        var meitou = MeitouProgram();
+        WarmSurface(meitou, shadedTargets, "water meitou");
+        if (shadedTargets.Formats != plainTargets.Formats) WarmSurface(meitou, plainTargets, "water meitou");
+
+        if (WaterFeatures.Underwater)
+        {
+            var uw = UnderwaterProgram();
+            var uwState = UnderwaterStateFor(SceneHost.PassState(plainTargets));
+            Gpu.Pipelines.Get(uwState.Pipeline(uw.Gpu, uw.Layout, uw.Topology, plainTargets.Formats, "water underwater"));
+            if (shadedTargets.Formats != plainTargets.Formats)
+            {
+                var shadedUwState = UnderwaterStateFor(SceneHost.PassState(shadedTargets));
+                Gpu.Pipelines.Get(shadedUwState.Pipeline(uw.Gpu, uw.Layout, uw.Topology, shadedTargets.Formats, "water underwater"));
+            }
+
+            _underwaterWarmed = true;
+        }
+    }
+
+    /// <summary>
     /// The water surface: one draw, blended, into the pass VkGl has open. Prepare sets the uniforms and the textures the shader reads (the height
     /// textures, the atmosphere and the heights' uniforms come through the frame globals); Record is one native segment with the pass's state
     /// and the water's own: no culling, depth test without write, alpha blending. No GL state is changed (phase 8 stage 2): the GL code set
@@ -4509,18 +4550,30 @@ public sealed unsafe class WaterRenderer : IDisposable
     }
 
     /// <summary>
-    /// Fullscreen blend-off, depth-off draw state shared by <see cref="DrawUnderwater"/> and its startup pipeline warmup.
+    /// Pre-builds the graphics pipeline for <paramref name="program"/> against <paramref name="targets"/> with <see cref="SceneHost.PassState"/>
+    /// (matching <c>DrawScene</c>).
     /// </summary>
-    DrawState UnderwaterState() => Gpu.CurrentState() with { Cull = CullMode.None, DepthTest = false, DepthWrite = false, Blend = BlendState.Off };
+    void WarmSurface(WaterProgram program, PassTargets targets, string name)
+    {
+        var state = WaterStateFor(SceneHost.PassState(targets), targets);
+        Gpu.Pipelines.Get(state.Pipeline(program.Gpu, program.Layout, program.Topology, targets.Formats, name));
+    }
+
+    /// <summary>
+    /// Fullscreen blend-off, depth-off draw state derived from <paramref name="baseState"/>, shared by <see cref="DrawUnderwater"/> and
+    /// <see cref="WarmPipeline"/>.
+    /// </summary>
+    static DrawState UnderwaterStateFor(DrawState baseState) =>
+        baseState with { Cull = CullMode.None, DepthTest = false, DepthWrite = false, Blend = BlendState.Off };
 
     /// <summary>
     /// What the GL code's Enable(DepthTest), DepthMask(false), Disable(CullFace), Enable(Blend) and BlendFunc made of the pass's state (the
-    /// depth test and blending only with the attachment they need, as VkGl's CurrentState).
+    /// depth test and blending only with the attachment they need, from <paramref name="baseState"/>).
     /// </summary>
-    DrawState WaterState(PassTargets targets)
+    static DrawState WaterStateFor(DrawState baseState, PassTargets targets)
     {
         bool hasDepth = targets.Formats.Depth != InternalFormat.None, hasColour = targets.Formats.Colour != InternalFormat.None;
-        return Gpu.CurrentState() with
+        return baseState with
         {
             Cull = CullMode.None,
             DepthTest = hasDepth,
@@ -4528,6 +4581,16 @@ public sealed unsafe class WaterRenderer : IDisposable
             Blend = hasColour ? AlphaBlend : BlendState.Off,
         };
     }
+
+    /// <summary>
+    /// Fullscreen blend-off, depth-off draw state for the current host pass.
+    /// </summary>
+    DrawState UnderwaterState() => UnderwaterStateFor(Gpu.CurrentState());
+
+    /// <summary>
+    /// Water draw state for <paramref name="targets"/> in the current host pass.
+    /// </summary>
+    DrawState WaterState(PassTargets targets) => WaterStateFor(Gpu.CurrentState(), targets);
 
     /// <summary>
     /// The pass's viewport and scissor and the draw's raster, depth and bias state into <paramref name="cmd"/>.

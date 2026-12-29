@@ -245,7 +245,8 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// Fills the vertex binding and attribute descriptions of the inputs (binding number = location).
     /// </summary>
-    static void FillVertexInputs(ReadOnlySpan<VertexInput> inputs, VertexInputBindingDescription* vbind, VertexInputAttributeDescription* vattr)
+    internal static void FillVertexInputs(ReadOnlySpan<VertexInput> inputs, VertexInputBindingDescription* vbind,
+        VertexInputAttributeDescription* vattr)
     {
         for (int i = 0; i < inputs.Length; i++)
         {
@@ -259,7 +260,8 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// The vertex input state of <paramref name="n"/> bindings with one attribute each.
     /// </summary>
-    static PipelineVertexInputStateCreateInfo VertexInputState(int n, VertexInputBindingDescription* vbind, VertexInputAttributeDescription* vattr)
+    internal static PipelineVertexInputStateCreateInfo VertexInputState(int n, VertexInputBindingDescription* vbind,
+        VertexInputAttributeDescription* vattr)
     {
         return new PipelineVertexInputStateCreateInfo
         {
@@ -274,7 +276,7 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// The rasterization state: line polygons only where the device fills them (else <see cref="GlConventions.VkPolygon"/>'s), depth clamp as asked.
     /// </summary>
-    static PipelineRasterizationStateCreateInfo RasterizationState(VulkanDevice device, bool depthClamp, PolygonKind polygon)
+    internal static PipelineRasterizationStateCreateInfo RasterizationState(VulkanDevice device, bool depthClamp, PolygonKind polygon)
     {
         var mode = polygon == PolygonKind.Line && device.FillModeNonSolid ? PolygonMode.Line : GlConventions.VkPolygon(polygon);
         return new PipelineRasterizationStateCreateInfo
@@ -289,7 +291,7 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// The multisample state: the targets' sample count and alpha to coverage.
     /// </summary>
-    static PipelineMultisampleStateCreateInfo MultisampleState(AttachmentFormats targets, bool alphaToCoverage)
+    internal static PipelineMultisampleStateCreateInfo MultisampleState(AttachmentFormats targets, bool alphaToCoverage)
     {
         return new PipelineMultisampleStateCreateInfo
         {
@@ -302,7 +304,7 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// Fills the colour attachments' blend state (the extra attachment is never blended) and returns the colour attachment count.
     /// </summary>
-    static uint FillBlendAttachments(VulkanDevice device, BlendState blendState, ColorMask colourMask,
+    internal static uint FillBlendAttachments(VulkanDevice device, BlendState blendState, ColorMask colourMask,
         (ColorMask Extra, ColorMask Extra2, ColorMask Extra3) masks, AttachmentFormats targets, PipelineColorBlendAttachmentState* attachments)
     {
         attachments[0] = new PipelineColorBlendAttachmentState
@@ -335,7 +337,7 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// The colour blend state over the filled attachments.
     /// </summary>
-    static PipelineColorBlendStateCreateInfo ColourBlendState(uint colourCount, PipelineColorBlendAttachmentState* attachments)
+    internal static PipelineColorBlendStateCreateInfo ColourBlendState(uint colourCount, PipelineColorBlendAttachmentState* attachments)
     {
         return new PipelineColorBlendStateCreateInfo
         {
@@ -361,7 +363,7 @@ public static unsafe class PipelineFactory
     /// <summary>
     /// The dynamic rendering formats: the colour attachments, the depth format, and stencil for the depth-stencil formats.
     /// </summary>
-    static PipelineRenderingCreateInfo RenderingInfo(AttachmentFormats targets, uint colourCount, Format* colourFormats)
+    internal static PipelineRenderingCreateInfo RenderingInfo(AttachmentFormats targets, uint colourCount, Format* colourFormats)
     {
         bool stencil = targets.Depth is InternalFormat.Depth24Stencil8 or InternalFormat.Depth32FStencil8;
         return new PipelineRenderingCreateInfo
@@ -379,7 +381,7 @@ public static unsafe class PipelineFactory
     /// fragment stage that can discard) the pipeline's own 1x1: a coarse fragment takes one alpha test for its whole block, so a cut-out (grass, a
     /// reed, a ruin's window) was cut in steps of 2 and 4 pixels where the fog hid most of the surface.
     /// </summary>
-    static PipelineFragmentShadingRateStateCreateInfoKHR ShadingRateState(bool fullRate)
+    internal static PipelineFragmentShadingRateStateCreateInfoKHR ShadingRateState(bool fullRate)
     {
         var rate = new PipelineFragmentShadingRateStateCreateInfoKHR
         {
@@ -491,6 +493,16 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     #region State
 
     /// <summary>
+    /// Whether <c>VK_EXT_graphics_pipeline_library</c> is enabled (<c>MEITOU_GPL=0</c> forces monolithic pipelines).
+    /// </summary>
+    static readonly bool GplEnabled = Environment.GetEnvironmentVariable("MEITOU_GPL") != "0";
+
+    /// <summary>
+    /// Whether fast-linked GPL pipelines are re-compiled monolithically on a background worker (<c>MEITOU_GPL_LTO=0</c> disables).
+    /// </summary>
+    static readonly bool GplLtoEnabled = Environment.GetEnvironmentVariable("MEITOU_GPL_LTO") != "0";
+
+    /// <summary>
     /// The device the pipelines are made on.
     /// </summary>
     readonly VulkanDevice _device;
@@ -518,6 +530,34 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     /// The programs whose pipelines a driver fault must not end the game with again (#2142).
     /// </summary>
     readonly PipelineFaultGuard _faults;
+    /// <summary>
+    /// Four-part GPL sub-library cache when supported and enabled; null uses monolithic creation directly.
+    /// </summary>
+    readonly GplPipelineCache? _gpl;
+    /// <summary>
+    /// Fast-linked pipelines queued for background monolithic re-linking (<see cref="GplLtoEnabled"/>).
+    /// </summary>
+    readonly Queue<(GraphicsPipelineDesc Desc, Pipeline Fast, ulong ProgramId)>? _ltoQueue;
+    /// <summary>
+    /// Fast-linked pipelines retired by the background LTO worker, flushed via <see cref="FrameRing.DeferDelete"/> on the render thread.
+    /// </summary>
+    readonly List<Pipeline> _retired = [];
+    /// <summary>
+    /// Signals the background LTO worker when items are queued or the library is disposed.
+    /// </summary>
+    readonly SemaphoreSlim? _ltoSignal;
+    /// <summary>
+    /// Background monolithic re-linking worker task when <see cref="GplLtoEnabled"/> is enabled.
+    /// </summary>
+    readonly Task? _ltoWorker;
+    /// <summary>
+    /// Monotonic <see cref="VulkanProgram.Id"/> currently being compiled by the background LTO worker (0 when idle).
+    /// </summary>
+    ulong _ltoActiveProgramId;
+    /// <summary>
+    /// Set by <see cref="Dispose"/> to stop background LTO work cleanly.
+    /// </summary>
+    bool _disposed;
 
     #endregion
 
@@ -531,6 +571,16 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
         this._device = device;
         this._shaders = shaders;
         _faults = new PipelineFaultGuard(device.PipelineFaultFolder, device.DeviceName, device.DriverVersion);
+        if (device.HasGraphicsPipelineLibrary && GplEnabled)
+        {
+            _gpl = new GplPipelineCache(device);
+            if (GplLtoEnabled)
+            {
+                _ltoQueue = new Queue<(GraphicsPipelineDesc, Pipeline, ulong)>();
+                _ltoSignal = new SemaphoreSlim(0);
+                _ltoWorker = Task.Factory.StartNew(LtoWorkerLoop, TaskCreationOptions.LongRunning);
+            }
+        }
     }
 
     /// <summary>
@@ -567,9 +617,21 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
         var todo = descs.Distinct().Where(d => { lock (_gate) return !_graphics.ContainsKey(d); }).ToArray();
         return Task.Run(() => Parallel.ForEach(todo, d =>
         {
-            var p = Create(d);
+            var p = Create(d, out ulong programId, out bool gplLinked);
             lock (_gate)
-                if (!_graphics.TryAdd(d, p)) _device.Vk.DestroyPipeline(_device.Device, p, null);
+            {
+                if (!_graphics.TryAdd(d, p))
+                {
+                    _device.Vk.DestroyPipeline(_device.Device, p, null);
+                    return;
+                }
+
+                if (gplLinked && _ltoQueue is not null)
+                {
+                    _ltoQueue.Enqueue((d, p, programId));
+                    _ltoSignal!.Release();
+                }
+            }
         }));
     }
 
@@ -581,7 +643,7 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     {
         lock (_gate)
             if (_variants.TryGetValue(desc, out var v)) return new GpuPipeline(desc, v.Handle);
-        var made = Create(desc, fragment);
+        var made = Create(desc, out _, out _, fragment);
         lock (_gate)
         {
             if (_variants.TryGetValue(desc, out var raced))
@@ -599,23 +661,53 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     /// <inheritdoc/>
     public GpuPipeline Get(in GraphicsPipelineDesc desc)
     {
+        bool useSlot = _ltoQueue is not null;
+        List<Pipeline>? retired = null;
         lock (_gate)
-            if (_graphics.TryGetValue(desc, out var p)) return new GpuPipeline(desc, p.Handle);
-        var created = Create(desc);
+        {
+            if (_retired.Count > 0)
+            {
+                retired = [.. _retired];
+                _retired.Clear();
+            }
+
+            if (_graphics.TryGetValue(desc, out var p))
+            {
+                if (retired is not null) DeferRetired(retired);
+                return new GpuPipeline(desc, useSlot ? 0 : p.Handle);
+            }
+        }
+
+        if (retired is not null) DeferRetired(retired);
+        var created = Create(desc, out ulong programId, out bool gplLinked);
         lock (_gate)
         {
             // Another thread may have made the same one meanwhile: keep the first, so every holder binds the same pipeline.
             if (_graphics.TryGetValue(desc, out var raced))
             {
                 _device.Vk.DestroyPipeline(_device.Device, created, null);
-                return new GpuPipeline(desc, raced.Handle);
+                return new GpuPipeline(desc, useSlot ? 0 : raced.Handle);
             }
 
             LatePipelines++;
             _graphics[desc] = created;
+            if (gplLinked && _ltoQueue is not null)
+            {
+                _ltoQueue.Enqueue((desc, created, programId));
+                _ltoSignal!.Release();
+            }
         }
 
-        return new GpuPipeline(desc, created.Handle);
+        return new GpuPipeline(desc, useSlot ? 0 : created.Handle);
+    }
+
+    /// <summary>
+    /// Schedules <paramref name="retired"/> fast-linked pipelines for destruction once in-flight frames finish.
+    /// </summary>
+    void DeferRetired(List<Pipeline> retired)
+    {
+        var (vk, dev) = (_device.Vk, _device.Device);
+        _device.Frames.DeferDelete(() => { foreach (var p in retired) vk.DestroyPipeline(dev, p, null); });
     }
 
     /// <inheritdoc/>
@@ -661,12 +753,14 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
 
     /// <summary>
     /// Makes a graphics pipeline of a description, with <paramref name="fragment"/> in place of the program's fragment module when given; names it
-    /// after the description.
+    /// after the description. Uses <see cref="_gpl"/> when enabled and no replacement fragment is given, falling back to monolithic creation on failure.
     /// </summary>
-    Pipeline Create(in GraphicsPipelineDesc d, ShaderModule fragment = default)
+    Pipeline Create(in GraphicsPipelineDesc d, out ulong programId, out bool gplLinked, ShaderModule fragment = default)
     {
         var p = _shaders.Backend(d.Program);
         if (p.VertexModule.Handle == 0 || p.FragmentModule.Handle == 0) throw new ArgumentException($"{p.Name}: not a graphics program");
+        programId = p.Id;
+        gplLinked = false;
         var fragmentModule = fragment.Handle != 0 ? fragment : p.FragmentModule;
         var extraMask = p.FragmentReflection?.Outputs.Any(o => o.Location == 1) == true ? DrawState.Rgba : ColorMask.None;
         var extra2Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 2) == true ? DrawState.Rgba : ColorMask.None;
@@ -675,14 +769,96 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
         Pipeline handle;
         using (var making = _faults.Enter(d.Name, p.Name))
         {
-            handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragmentModule, p.Layout, d.Vertex.Inputs, d.Topology, d.Targets,
-                d.Blend, d.ColourMask, d.Polygon, d.AlphaToCoverage, d.DepthClamp, extraMask, p.TessControlModule, p.TessEvaluationModule,
-                extra2Mask, p.FragmentDiscards, extra3Mask);
+            if (_gpl is not null && fragment.Handle == 0)
+            {
+                try
+                {
+                    handle = _gpl.CreateGraphics(d, p, extraMask, extra2Mask, extra3Mask);
+                    gplLinked = true;
+                }
+                catch (VulkanException e) when (e.Result is not (Result.ErrorDeviceLost or Result.ErrorOutOfDeviceMemory or Result.ErrorOutOfHostMemory))
+                {
+                    Console.WriteLine($"pipeline  GPL fallback to monolithic for {Named(d.Name, p.Name)}: {e.Message}");
+                    handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragmentModule, p.Layout, d.Vertex.Inputs, d.Topology,
+                        d.Targets, d.Blend, d.ColourMask, d.Polygon, d.AlphaToCoverage, d.DepthClamp, extraMask, p.TessControlModule,
+                        p.TessEvaluationModule, extra2Mask, p.FragmentDiscards, extra3Mask);
+                }
+            }
+            else
+            {
+                handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragmentModule, p.Layout, d.Vertex.Inputs, d.Topology, d.Targets,
+                    d.Blend, d.ColourMask, d.Polygon, d.AlphaToCoverage, d.DepthClamp, extraMask, p.TessControlModule, p.TessEvaluationModule,
+                    extra2Mask, p.FragmentDiscards, extra3Mask);
+            }
+
             making.Made();
         }
 
         if (d.Name.Length > 0) _device.SetName(ObjectType.Pipeline, handle.Handle, d.Name);
         return handle;
+    }
+
+    /// <summary>
+    /// Compiles fast-linked GPL pipelines into monolithic full-LTO pipelines off the render thread and swaps the slot handles cleanly.
+    /// </summary>
+    void LtoWorkerLoop()
+    {
+        while (true)
+        {
+            _ltoSignal!.Wait();
+            while (true)
+            {
+                GraphicsPipelineDesc desc;
+                Pipeline fast;
+                ulong programId;
+                VulkanProgram p;
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    if (_ltoQueue!.Count == 0) break;
+
+                    (desc, fast, programId) = _ltoQueue.Dequeue();
+                    if (!_graphics.TryGetValue(desc, out var cur) || cur.Handle != fast.Handle) continue;
+
+                    p = _shaders.Backend(desc.Program);
+                    _ltoActiveProgramId = programId;
+                }
+
+                Pipeline optimized = default;
+                try
+                {
+                    var extraMask = p.FragmentReflection?.Outputs.Any(o => o.Location == 1) == true ? DrawState.Rgba : ColorMask.None;
+                    var extra2Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 2) == true ? DrawState.Rgba : ColorMask.None;
+                    var extra3Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 3) == true ? DrawState.Rgba : ColorMask.None;
+                    optimized = PipelineFactory.CreateGraphics(_device, p.VertexModule, p.FragmentModule, p.Layout, desc.Vertex.Inputs,
+                        desc.Topology, desc.Targets, desc.Blend, desc.ColourMask, desc.Polygon, desc.AlphaToCoverage, desc.DepthClamp,
+                        extraMask, p.TessControlModule, p.TessEvaluationModule, extra2Mask, p.FragmentDiscards, extra3Mask);
+                    if (desc.Name.Length > 0) _device.SetName(ObjectType.Pipeline, optimized.Handle, desc.Name);
+                }
+                catch
+                {
+                    optimized = default;
+                }
+
+                lock (_gate)
+                {
+                    _ltoActiveProgramId = 0;
+                    Monitor.PulseAll(_gate);
+                    if (optimized.Handle != 0)
+                    {
+                        if (!_disposed && _graphics.TryGetValue(desc, out var cur) && cur.Handle == fast.Handle)
+                        {
+                            _graphics[desc] = optimized;
+                            _retired.Add(fast);
+                        }
+                        else
+                        {
+                            _device.Vk.DestroyPipeline(_device.Device, optimized, null);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #endregion
@@ -721,13 +897,16 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     #region Lifetime
 
     /// <summary>
-    /// Destroys the pipelines of <paramref name="program"/> after the frames in flight.
+    /// Destroys the pipelines and cached GPL shader sub-libraries of <paramref name="program"/> after the frames in flight.
     /// </summary>
     public void Forget(GpuProgram program)
     {
+        ulong programId = _shaders.Backend(program).Id;
         List<Pipeline> doomed = [];
         lock (_gate)
         {
+            while (_ltoActiveProgramId == programId) Monitor.Wait(_gate);
+
             foreach (var k in _graphics.Keys.Where(k => k.Program == program).ToList())
             {
                 doomed.Add(_graphics[k]);
@@ -745,17 +924,40 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
                 doomed.Add(_variants[k]);
                 _variants.Remove(k);
             }
+
+            if (_retired.Count > 0)
+            {
+                doomed.AddRange(_retired);
+                _retired.Clear();
+            }
         }
 
+        _gpl?.Forget(programId, doomed);
         var (vk, dev) = (_device.Vk, _device.Device);
         _device.Frames.DeferDelete(() => { foreach (var p in doomed) vk.DestroyPipeline(dev, p, null); });
     }
 
     /// <summary>
-    /// Destroys every pipeline at once, the variants included.
+    /// Destroys every pipeline at once, the variants and GPL sub-libraries included.
     /// </summary>
     public void Dispose()
     {
+        if (_ltoWorker is not null)
+        {
+            lock (_gate)
+            {
+                _disposed = true;
+                _ltoQueue!.Clear();
+            }
+
+            _ltoSignal!.Release();
+            _ltoWorker.GetAwaiter().GetResult();
+            _ltoSignal.Dispose();
+        }
+
+        _gpl?.Dispose();
+        foreach (var p in _retired) _device.Vk.DestroyPipeline(_device.Device, p, null);
+        _retired.Clear();
         foreach (var p in _graphics.Values) _device.Vk.DestroyPipeline(_device.Device, p, null);
         foreach (var p in _compute.Values) _device.Vk.DestroyPipeline(_device.Device, p, null);
         foreach (var p in _variants.Values) _device.Vk.DestroyPipeline(_device.Device, p, null);

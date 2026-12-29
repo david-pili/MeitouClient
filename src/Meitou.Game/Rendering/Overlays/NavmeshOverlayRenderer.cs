@@ -110,6 +110,11 @@ public sealed unsafe class NavmeshOverlayRenderer : IDisposable
     public bool Visible { get; set; }
 
     /// <summary>
+    /// Picture format for which <see cref="WarmPipeline"/> last warmed the triangle and edge pipelines.
+    /// </summary>
+    InternalFormat _warmedFormat;
+
+    /// <summary>
     /// Makes the program, its two pipelines and the vertex layout; the geometry comes with <see cref="SetMesh"/>.
     /// </summary>
     public NavmeshOverlayRenderer(IGpuContext gpu)
@@ -159,6 +164,21 @@ public sealed unsafe class NavmeshOverlayRenderer : IDisposable
         var buffer = DeviceBuffer.Create(_gpu, sizeof(float) * (ulong)data.Length, BufferUse.Vertex, name);
         using (var batch = _gpu.Uploads.Begin()) batch.Write(buffer, 0, MemoryMarshal.AsBytes(data.AsSpan()));
         return (buffer, data.Length / Stride);
+    }
+
+    /// <summary>
+    /// Pre-builds both the triangle fill and line edge pipelines for <paramref name="pictureFormat"/> ahead of build mode or debug overlay use.
+    /// </summary>
+    public void WarmPipeline(InternalFormat pictureFormat)
+    {
+        if (_warmedFormat == pictureFormat) return;
+
+        _warmedFormat = pictureFormat;
+        var formats = new AttachmentFormats(pictureFormat, InternalFormat.None, 1);
+        var state = DrawState.For(formats, _gpu.DepthClamp, blend: new BlendState(true, BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha),
+            depthClamp: _gpu.DepthClamp);
+        _triangles.Get(state, formats, _vertexSource);
+        _lines.Get(state, formats, _vertexSource);
     }
 
     /// <summary>

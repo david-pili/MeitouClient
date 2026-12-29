@@ -182,6 +182,11 @@ public sealed class HoverOutlineRenderer : IDisposable
     readonly NativeSegment _segment;
 
     /// <summary>
+    /// Picture format for which <see cref="WarmPipeline"/> last warmed <see cref="_segment"/>.
+    /// </summary>
+    InternalFormat _warmedFormat;
+
+    /// <summary>
     /// The program's uniforms: the scene depth's scale, the mask's and the scene's depth planes, the mask's colour, the outline's radius, the mask's
     /// kind, the water's surface and the scale to clip space.
     /// </summary>
@@ -212,6 +217,20 @@ public sealed class HoverOutlineRenderer : IDisposable
         _maskLinear = _program.Sampler("uMaskLinear");
         _maskDepth = _program.Sampler("uMaskDepth");
         _sceneDepth = _program.Sampler("uSceneDepth");
+    }
+
+    /// <summary>
+    /// Pre-builds the hover outline pipeline for <paramref name="pictureFormat"/> ahead of the first hovered character or selected building.
+    /// </summary>
+    internal void WarmPipeline(InternalFormat pictureFormat)
+    {
+        if (_warmedFormat == pictureFormat) return;
+
+        _warmedFormat = pictureFormat;
+        var formats = new AttachmentFormats(pictureFormat, InternalFormat.None, 1);
+        var state = DrawState.For(formats, _gpu.DepthClamp,
+            blend: new BlendState(true, BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha));
+        _segment.Get(state, formats, null);
     }
 
     /// <summary>

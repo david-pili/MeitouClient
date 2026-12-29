@@ -1687,6 +1687,66 @@ public sealed unsafe class ParticleRenderer : IEffectGroups, IDisposable
     readonly Dictionary<(DrawState Base, bool DepthTest, BlendState Blend, ColorMask Mask), DrawState> _drawStateCache = [];
 
     /// <summary>
+    /// Formats last warmed by <see cref="WarmPipelines"/> so repeated frame calls are a single tuple compare.
+    /// </summary>
+    (AttachmentFormats Scene, AttachmentFormats Low, InternalFormat Late)? _warmedFormats;
+
+    /// <summary>
+    /// Pre-builds all particle pipelines (<see cref="Kind.Colour"/>, <see cref="Kind.Low"/>, <see cref="Kind.Coverage"/>,
+    /// <see cref="Kind.FireLight"/>, and <see cref="Kind.Late"/> across active blend modes and depth tests) ahead of first weather or fire entry.
+    /// </summary>
+    internal void WarmPipelines(AttachmentFormats sceneFormats, AttachmentFormats lowFormats, InternalFormat lateFormat)
+    {
+        if (_warmedFormats == (sceneFormats, lowFormats, lateFormat)) return;
+
+        _warmedFormats = (sceneFormats, lowFormats, lateFormat);
+        ReadOnlySpan<ParticleBlend> blends = [ParticleBlend.Alpha, ParticleBlend.Add, ParticleBlend.Modulate, ParticleBlend.ColourBlend,
+            ParticleBlend.Opaque];
+        ReadOnlySpan<bool> depthTests = [false, true];
+
+        var sceneBase = DrawState.SceneDepth(sceneFormats, DrawState.Rgb);
+        foreach (var blend in blends)
+            foreach (bool depthTest in depthTests)
+                _segment.Get(CachedParticleState(sceneBase, depthTest, BlendFor(blend), DrawState.Rgb), sceneFormats, _vertexSource);
+
+        var lowBase = DrawState.SceneDepth(lowFormats, DrawState.Rgb);
+        var lowBlend = new BlendState(true, BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha);
+        foreach (bool depthTest in depthTests)
+            _segment.Get(CachedParticleState(lowBase, depthTest, lowBlend, DrawState.Rgba), lowFormats, _vertexSource);
+
+        var reactiveFormats = new AttachmentFormats(InternalFormat.R32F, sceneFormats.Depth, 1);
+        var reactiveBase = DrawState.SceneDepth(reactiveFormats, ColorMask.R);
+        var maxBlend = new BlendState(true, BlendingFactor.One, BlendingFactor.One, BlendOperation.Max, BlendOperation.Max);
+        foreach (bool depthTest in depthTests)
+            _segment.Get(CachedParticleState(reactiveBase, depthTest, maxBlend, ColorMask.R), reactiveFormats, _vertexSource);
+
+        var motionFormats = new AttachmentFormats(InternalFormat.Rgba16F, sceneFormats.Depth, 1);
+        var motionBase = DrawState.SceneDepth(motionFormats, ColorMask.A);
+        var addBlend = new BlendState(true, BlendingFactor.One, BlendingFactor.One);
+        foreach (bool depthTest in depthTests)
+            _segment.Get(CachedParticleState(motionBase, depthTest, addBlend, ColorMask.A), motionFormats, _vertexSource);
+
+        var fireFormats = new AttachmentFormats(InternalFormat.R16F, sceneFormats.Depth, 1);
+        var fireBase = DrawState.SceneDepth(fireFormats, ColorMask.R);
+        foreach (bool depthTest in depthTests)
+            _segment.Get(CachedParticleState(fireBase, depthTest, addBlend, ColorMask.R), fireFormats, _vertexSource);
+
+        WarmLateFormats(lateFormat, blends);
+        if (sceneFormats.Colour != InternalFormat.None && sceneFormats.Colour != lateFormat) WarmLateFormats(sceneFormats.Colour, blends);
+    }
+
+    /// <summary>
+    /// Pre-builds <see cref="Kind.Late"/> streak pipelines for <paramref name="colourFormat"/> across all particle blend modes.
+    /// </summary>
+    void WarmLateFormats(InternalFormat colourFormat, ReadOnlySpan<ParticleBlend> blends)
+    {
+        var lateFormats = new AttachmentFormats(colourFormat, InternalFormat.None, 1);
+        var lateBase = DrawState.For(lateFormats, _gpu.DepthClamp, mask: DrawState.Rgb);
+        foreach (var blend in blends)
+            _segment.Get(CachedParticleState(lateBase, depthTest: false, BlendFor(blend), DrawState.Rgb), lateFormats, _vertexSource);
+    }
+
+    /// <summary>
     /// Returns a cached <see cref="DrawState"/> matching the particle pass parameters without allocating on every draw.
     /// </summary>
     DrawState CachedParticleState(DrawState baseState, bool depthTest, BlendState blend, ColorMask mask)

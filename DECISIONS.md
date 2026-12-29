@@ -10,8 +10,10 @@ Current choices; implementation details belong in the linked references.
 - **Ownership:** `WorldSession` owns clocks, input, camera and world; GPU state belongs to Rendering.
   Navigation uses DotRecast and our cache; Havok is a reference. [docs/engine.md](docs/engine.md).
 - **Rendering:** Vulkan only; native API/Core/compiler in `Meitou.Game/Rendering/Gpu/`, windowing in
-  `Meitou.Game/Rendering/Display/`. Retain `LegacyProgram` and `GlConventions` while needed. Images use
-  GENERAL. Require bindless descriptor indexing and multi-draw indirect; no native-model fallback.
+  `Meitou.Game/Rendering/Display/`. Retain `LegacyProgram` and `GlConventions` while needed. Images default to
+  `VK_KHR_unified_image_layouts` (`GENERAL` with `general` fallback; `MEITOU_OPTIMAL_LAYOUTS=optimal` for explicit transitions). Graphics pipelines
+  use `VK_EXT_graphics_pipeline_library` with background monolithic LTO re-linking (`MEITOU_GPL`/`MEITOU_GPL_LTO`). Require bindless descriptor
+  indexing and multi-draw indirect; no native-model fallback.
   [docs/renderer-native.md](docs/renderer-native.md). Scene depth: one reversed 32-bit float buffer, 0..1 clip depth, far =
   view distance; shadow and preview targets conventional ([docs/renderer-native.md](docs/renderer-native.md) "Depth").
 - **Visual modes:** Faithful follows the original. Meitou improvements use independent switches
@@ -32,7 +34,7 @@ Current choices; implementation details belong in the linked references.
   Streamline there), loaded only with the DLSS model present.
   Vendor binaries are not committed. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
   [docs/engine.md](docs/engine.md#rendering-and-upscaling).
-- **Shaders:** own GLSL, bundled shaderc, SPIR-V binding shifts and versioned cache keys. Kenshi
+- **Shaders:** own GLSL, bundled shaderc (`OptimizationLevel.Zero` kept without post-reflection `spirv-opt`, which regressed RADV occupancy/GI), SPIR-V binding shifts and versioned cache keys. Kenshi
   HLSL supplies facts only. [docs/renderer-native.md](docs/renderer-native.md).
 - **GI:** requested by default unless `--no-gi`; ray queries require supported hardware. Faithful keeps flat ambient. Quality may trade performance for
   lighting. Unsupported hardware uses the documented fallback. [docs/render-gi.md](docs/render-gi.md).

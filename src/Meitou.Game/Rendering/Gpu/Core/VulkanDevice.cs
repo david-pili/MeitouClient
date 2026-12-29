@@ -1146,6 +1146,18 @@ public sealed unsafe class VulkanDevice : IDisposable
     /// </summary>
     const uint MoltenPushBuffers = 31 - 8 - 1 - 16;
     /// <summary>
+    /// VK_EXT_graphics_pipeline_library is enabled (with VK_KHR_pipeline_library).
+    /// </summary>
+    public bool HasGraphicsPipelineLibrary { get; private set; }
+    /// <summary>
+    /// Whether linking 4 GPL sub-libraries is fast on this driver (no heavy cross-stage optimization at link time).
+    /// </summary>
+    public bool HasGplFastLinking { get; private set; }
+    /// <summary>
+    /// Whether vertex outputs and fragment inputs may declare independent interpolation decorations across GPL shader libraries.
+    /// </summary>
+    public bool HasGplIndependentInterpolation { get; private set; }
+    /// <summary>
     /// Extension present and all of the five sub-features below supported.
     /// </summary>
     public bool HasExtendedDynamicState3 { get; private set; }
@@ -1952,6 +1964,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         {
             SType = StructureType.PhysicalDeviceUnifiedImageLayoutsFeaturesKhr,
         };
+        var gpl = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT { SType = StructureType.PhysicalDeviceGraphicsPipelineLibraryFeaturesExt };
         var upscaler = UpscalerFeatures.For(AsksFsr4Features ? have : []);
 
         bool extEds2 = have.Contains("VK_EXT_extended_dynamic_state2");
@@ -1959,6 +1972,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         bool extVid = have.Contains("VK_EXT_vertex_input_dynamic_state");
         bool extPush = have.Contains("VK_KHR_push_descriptor");
         bool extBary = have.Contains("VK_KHR_fragment_shader_barycentric");
+        bool extGpl = have.Contains("VK_KHR_pipeline_library") && have.Contains("VK_EXT_graphics_pipeline_library");
         OffersRayQuery = have.Contains("VK_KHR_acceleration_structure") && have.Contains("VK_KHR_ray_query")
             && have.Contains("VK_KHR_deferred_host_operations");
         bool extRay = _options.RayTracing && OffersRayQuery;
@@ -2009,6 +2023,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         Link(ref binding, extBinding);
         Link(ref priority, extPriority);
         Link(ref pageable, extPageable);
+        Link(ref gpl, extGpl);
         Link(ref upscaler.CooperativeMatrix, upscaler.CooperativeMatrixExtension is not null);
         Link(ref upscaler.Float8, upscaler.Float8Extension is not null);
         Link(ref upscaler.Derivatives, upscaler.DerivativesExtension is not null);
@@ -2020,6 +2035,7 @@ public sealed unsafe class VulkanDevice : IDisposable
 
         ReadFeatures(in v13, in v12, in v11, in eds2, in eds3, in vid, in bary, in accel, in rayQuery, in core, extEds2, extEds3, extVid, extPush,
             extBary, extRay);
+        HasGraphicsPipelineLibrary = extGpl && gpl.GraphicsPipelineLibrary;
         extVrs = extVrs && vrs.AttachmentFragmentShadingRate && ShadingRateAttachmentFormatOk(pd, Format.R8Uint);
         HasFsr4Fp8Features = AsksFsr4Features && Fsr4Fp8Supported(pd, in upscaler, in v13, in v12, in v11, in core);
         HasFsr4Int8Features = AsksFsr4Features && Fsr4Int8Supported(pd, in upscaler, in v13, in v12, in core);
@@ -2039,6 +2055,12 @@ public sealed unsafe class VulkanDevice : IDisposable
             PNext = unified.PNext,
             UnifiedImageLayouts = HasUnifiedImageLayouts,
         };
+        gpl = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
+        {
+            SType = StructureType.PhysicalDeviceGraphicsPipelineLibraryFeaturesExt,
+            PNext = gpl.PNext,
+            GraphicsPipelineLibrary = HasGraphicsPipelineLibrary,
+        };
         upscaler.Enable(EnablesFsr4Features, HasFsr4FrameGenerationFeatures);
         f2.Features = EnabledCoreFeatures(in core);
         var names = DeviceExtensionNames(have, extEds2, extEds3, extVid, extPush, extBary, extVrs, extPresentId);
@@ -2047,6 +2069,11 @@ public sealed unsafe class VulkanDevice : IDisposable
         if (HasAddressBindingReport) names.Add("VK_EXT_device_address_binding_report");
         if (HasMemoryPriority) names.Add("VK_EXT_memory_priority");
         if (HasPageableMemory) names.Add("VK_EXT_pageable_device_local_memory");
+        if (HasGraphicsPipelineLibrary)
+        {
+            names.Add("VK_KHR_pipeline_library");
+            names.Add("VK_EXT_graphics_pipeline_library");
+        }
         upscaler.AddExtensions(names);
         HasFullScreenExclusive = HasSwapchain && _surfaceCapabilities2 && have.Contains("VK_EXT_full_screen_exclusive");
         if (HasFullScreenExclusive) names.Add("VK_EXT_full_screen_exclusive");
@@ -2547,6 +2574,18 @@ public sealed unsafe class VulkanDevice : IDisposable
             {
                 MaxPushDescriptors = 16;
             }
+        }
+
+        if (HasGraphicsPipelineLibrary)
+        {
+            var gplProps = new PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT
+            {
+                SType = StructureType.PhysicalDeviceGraphicsPipelineLibraryPropertiesExt,
+            };
+            var p2 = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &gplProps };
+            Vk.GetPhysicalDeviceProperties2(pd, &p2);
+            HasGplFastLinking = gplProps.GraphicsPipelineLibraryFastLinking;
+            HasGplIndependentInterpolation = gplProps.GraphicsPipelineLibraryIndependentInterpolationDecoration;
         }
 
         if (HasRayQuery)

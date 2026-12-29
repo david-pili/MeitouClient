@@ -609,6 +609,10 @@ All environment variables starting with `MEITOU_` are automatically recorded in 
 | `MEITOU_SUN_MAP_CACHE` | `src/Meitou.Game/Rendering/Gi/TracedSunCache.cs` | `0`: disables caching of static traced sun-map texels (A/B test). |
 | `MEITOU_SUN_MAP_SPREAD` | `src/Meitou.Game/Rendering/Shadows/ShadowPass.Meitou.cs` | `0`: updates every traced sun-map layer every frame instead of spreading updates (A/B test). |
 | `MEITOU_TERRAIN_RESOLVE` | `src/Meitou.Game/Rendering/Post/PostProcess.TerrainResolve.cs` | `0`: draws terrain patches twice instead of resolving terrain colour in a post pass (A/B test). |
+| `MEITOU_FOLD_REFLECT_RESOLVE` | `src/Meitou.Game/Rendering/Frame/ReflectionPass.cs` | `0`: disables folding reflection MSAA resolve into `EndRendering` and uses the legacy resolve pass (default: `1`, folded). |
+| `MEITOU_OPTIMAL_LAYOUTS` | `src/Meitou.Game/Rendering/Gpu/Core/VulkanDevice.cs` | Vulkan image layout strategy (`general`, `unified`, or `optimal`; default: `unified`, falling back to `general`). |
+| `MEITOU_GPL` | `src/Meitou.Game/Rendering/Gpu/Pipelines.cs` | `0`: disables `VK_EXT_graphics_pipeline_library` four-part pipeline splitting and creates monolithic pipelines directly (default: `1` when supported). |
+| `MEITOU_GPL_LTO` | `src/Meitou.Game/Rendering/Gpu/Pipelines.cs` | `0`: disables background monolithic LTO re-linking of fast-linked GPL pipelines (default: `1`). |
 | `MEITOU_TITLE_AMBUSH` | `src/Meitou.Game/Title/TitleAmbush.cs` | `1`: forces the rare title-screen ambush event; `0`: disables it (unset rolls 1 in 5000). |
 | `MEITOU_TERRAIN_RELIEF_PASS` | `src/Meitou.Game/Rendering/Terrain/TerrainLateColour.cs` | `0`: the ground parallax marches in the terrain's resolve instead of a pass of its own (A/B). |
 | `MEITOU_TERRAIN_PREPASS_DEPTH` | `src/Meitou.Game/Rendering/Terrain/TerrainLateColour.cs` | `1`/`0`: the terrain resolve's prepass writes its depth from the fragment's z, or leaves the rasteriser's (default: on for macOS; A/B). |

@@ -262,7 +262,8 @@ static partial class WorldFrame
     }
 
     /// <summary>
-    /// Idempotent one-shot warmup for travel-only pipelines (mesh motion, character trail imprints, rock impostor bake) under the loading cover.
+    /// Idempotent one-shot warmup for travel-only and late-trigger pipelines (mesh motion, character trail imprints, rock impostor bake, blood decals,
+    /// hover/selection masks and outline, particle variants, and navmesh/build/inspector overlays) under the loading cover.
     /// </summary>
     static void WarmPipelines(ref FrameState f)
     {
@@ -276,6 +277,27 @@ static partial class WorldFrame
 
         gpu.Characters?.PrepareImprintPipeline();
         if (gpu.Foliage is not null) gpu.Terrain.WarmRockBake(new AttachmentFormats(InternalFormat.Rgba8, InternalFormat.DepthComponent24, 1));
+
+        var pictureFormat = f.Post.Target?.Desc.Format ?? InternalFormat.Rgba8;
+        int reflectionSamples = 0;
+        if (gpu.Reflection is { Level: > 0 } reflection)
+        {
+            int maxSamples = f.Post.Context.MaxSampleCount;
+            reflectionSamples = 1;
+            while (reflectionSamples * 2 <= reflection.Samples && reflectionSamples * 2 <= maxSamples) reflectionSamples *= 2;
+        }
+
+        gpu.Decals?.WarmPipeline(f.Post.SceneTargets.Formats.Colour);
+        gpu.HoverOutline?.WarmPipeline(pictureFormat);
+        gpu.Characters?.WarmHoverPipeline();
+        gpu.Objects?.WarmSelectionPipeline(reflectionSamples);
+        gpu.Particles?.WarmPipelines(f.Post.SceneTargetsForParticles.Formats,
+            new AttachmentFormats(InternalFormat.Rgba16F, InternalFormat.DepthComponent24, 1), InternalFormat.Rgba16F);
+        if (f.Post is PostProcess post) post.WarmLateParticles(pictureFormat);
+        gpu.Water?.WarmPipeline(f.Post.WithShadingRate(f.Post.SceneTargets), f.Post.SceneTargets);
+        gpu.NavmeshOverlay?.WarmPipeline(pictureFormat);
+        gpu.TownRangeOverlay?.WarmPipeline(pictureFormat);
+        gpu.InspectorOverlay?.WarmPipeline(pictureFormat);
     }
 
     /// <summary>

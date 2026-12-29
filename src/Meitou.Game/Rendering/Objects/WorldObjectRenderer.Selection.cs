@@ -54,6 +54,11 @@ public sealed partial class WorldObjectRenderer
     readonly HashSet<string> _selecting = [];
 
     /// <summary>
+    /// Lighting mode and reflection sample count for which selection, ghost, and MSAA reflection pipelines were last warmed.
+    /// </summary>
+    (LightingMode Mode, int ReflectionSamples)? _selectionWarmed;
+
+    /// <summary>
     /// The buildings whose draws the next colour pass keeps for <see cref="DrawSelectionMasks"/> (their keys: their parts and their layout objects);
     /// the main view sets it round its <see cref="Draw"/>, as it does <see cref="FogCull"/>. Empty: none.
     /// </summary>
@@ -312,6 +317,55 @@ public sealed partial class WorldObjectRenderer
         if (index < _selectionTargets.Count) _selectionTargets[index] = (colour, depth);
         else _selectionTargets.Add((colour, depth));
         return (colour, depth);
+    }
+
+    /// <summary>
+    /// Pre-builds the selection/build-ghost mask pipelines (<c>Srgb8Alpha8</c>/<c>DepthComponent24</c>) and, when
+    /// <paramref name="reflectionSamples"/> &gt; 0, the multisampled water-reflection object pipelines (<c>Rgba16F</c>/<c>DepthComponent24</c>) for
+    /// the active lighting mode.
+    /// </summary>
+    internal void WarmSelectionPipeline(int reflectionSamples = 0)
+    {
+        LightingMode mode = _colourFaulted ? LightingMode.Lean : LeanLighting.Mode;
+        if (_selectionWarmed == (mode, reflectionSamples)) return;
+
+        _selectionWarmed = (mode, reflectionSamples);
+        Span<LegacyProgram.Attribute?> attributes = stackalloc LegacyProgram.Attribute?[16];
+        GpuVertex.ObjectFormats().AsSpan().CopyTo(attributes);
+        AddRows(attributes);
+        var colour = ColourProg(feedback: false, groundBlend: false);
+        var solid = SolidProg(feedback: false, groundBlend: false);
+        ReflectedProgram? bandProg = null;
+        if (GroundBandShaders.Enabled && !_bandVariants.TryGetValue(mode, out bandProg))
+            _bandVariants[mode] = bandProg = NewBandProgram(mode);
+
+        WarmMaskAndReflectionFormats(new AttachmentFormats(InternalFormat.Srgb8Alpha8, InternalFormat.DepthComponent24, 1), attributes,
+            colour, solid, bandProg);
+        if (reflectionSamples > 0)
+        {
+            WarmMaskAndReflectionFormats(new AttachmentFormats(InternalFormat.Rgba16F, InternalFormat.DepthComponent24, reflectionSamples),
+                attributes, colour, solid, bandProg);
+        }
+    }
+
+    /// <summary>
+    /// Pre-builds the object colour, solid, and optional ground-band pipelines for <paramref name="formats"/>.
+    /// </summary>
+    void WarmMaskAndReflectionFormats(AttachmentFormats formats, ReadOnlySpan<LegacyProgram.Attribute?> attributes, ReflectedProgram colour,
+        ReflectedProgram solid, ReflectedProgram? bandProg)
+    {
+        var state = DrawState.SceneDepth(formats) with { Cull = CullMode.None };
+        foreach (var p in (ReadOnlySpan<ReflectedProgram>)[colour, solid])
+            Gpu.Pipelines.Get(state.Pipeline(p.P, p.Layout(attributes), PrimitiveType.Triangles, formats, "objects"));
+
+        if (bandProg is null) return;
+
+        var (biasConstant, biasSlope) = DepthConvention.TowardViewer(2);
+        var bandState = Gpu.HasClipDistance
+            ? state with { Compare = DepthConvention.SceneCompare, DepthWrite = false, BiasEnable = true, BiasConstant = biasConstant,
+                BiasSlope = biasSlope }
+            : state with { Compare = DepthFunction.Equal, DepthWrite = false };
+        Gpu.Pipelines.Get(bandState.Pipeline(bandProg.P, bandProg.Layout(attributes), PrimitiveType.Triangles, formats, "objects band"));
     }
 
     /// <summary>

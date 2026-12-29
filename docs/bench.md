@@ -208,9 +208,10 @@ Second round, same method: `ProductionSystem.SlowWorld`'s town lookup (a closure
 Simulation side (**Observed**, headless probe of a ~1600-character town save, 2026-11-01): ~0.21 MB a tick (1.72 MB before): `World.Publish` reuses its character snapshots and layer lists (docs/simulation.md "Snapshots"), and `BodySystem.HungerFloor` and `AnimationSystem.PainHold` no longer allocate per character. Collections per 1800 ticks (a minute at 1x): ~41 before the snapshot reuse, 5-6 after.
 Pipelines are made on first use (`PipelineLibrary.Prepare` has no caller): the loading warm-up's frames make what they draw, the squad portraits included
 (requested under the cover though the interface is hidden), and the terrain resolve's parts, the see-through and the build menu's icon pipelines, which a
-view may not draw, are made with the first frame. Still made in play: the blood decals', the hover masks' and outline's (0-19 ms each with a cold NVIDIA
-cache on Linux), a particle variant's (12-26 ms after the lift) and the build mode navmesh overlay's (6-10 ms; one each per session). Every frame's count is
-in `frames.csv` (`late_pipelines`).
+view may not draw, are made with the first frame. Blood decals/surfaces, hover masks/outline, particle variants (`post particle depth`/`soft depth`/`composite`/`coverage`),
+build/town/inspector overlays, `objects` MSAA reflection, `character preview resolve`, and `water` are also warmed in `WarmPipelines`.
+**Verified** (cold `--play-bench`, RADV GFX1201, Mesa `26.3.3`): in-play `late_pipelines` `6 -> 0` (eliminating `orbit` `122.3 -> 20.0 ms` and
+`horizon` `206.6 -> 37.2 ms` hitches). Every frame's count is in `frames.csv` (`late_pipelines`).
 ReadyToRun does not compile Bepu's generic instantiations ahead, so it does not replace `RagdollPhysics.WarmUpOnce`; what the game thread still compiles is
 framework generics over the game's types (sorts, LINQ).
 Commands are given on wall time, so two runs' simulations part after a few minutes (from "paths" the squad stands elsewhere): compare segments before that.

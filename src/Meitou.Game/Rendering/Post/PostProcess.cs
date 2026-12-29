@@ -2365,14 +2365,7 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
             c.P.Set(c.FullSize, (float)_width, (float)_height);
             c.P.Set(c.Limit, mask == ColorMask.A ? 2f : 1f);   // the TAA takes half the motion target's alpha, so 2 is "all current frame"
             Draw(c.P, target.Attachment, target.Format, target.Width, target.Height, target.Width, target.Height,
-                PassState with
-                {
-                    // The FSR/MetalFX reactive mask is a confidence in [0, 1]; overlap must not add past 1.
-                    Blend = mask == ColorMask.R
-                        ? new BlendState(true, BlendingFactor.One, BlendingFactor.One, BlendOperation.Max, BlendOperation.Max)
-                        : new BlendState(true, BlendingFactor.One, BlendingFactor.One),
-                    ColourMask = mask,
-                });
+                ParticleCoverageState(mask));
         }
         CloseSegment();
     }
@@ -2472,13 +2465,8 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
         cmd.SetRaster(s.Cull, s.Front);
         cmd.SetDepth(s.DepthTest, s.DepthWrite, s.Compare);
         cmd.SetDepthBias(s.BiasEnable, s.BiasConstant, s.BiasSlope);
-        if (!_pipelines.TryGetValue((p, format, depthFormat, extraFormat, extra2Format, s), out var pipeline))
-        {
-            _pipelines[(p, format, depthFormat, extraFormat, extra2Format, s)] = pipeline = Gpu.Pipelines.Get(s.Pipeline(p.Program,
-                p.VertexLayout([]), PrimitiveType.Triangles,
-                new AttachmentFormats(format, depthFormat, Extra: extraFormat, Extra2: extra2Format), p.Name));
-        }
-        cmd.BindPipeline(pipeline);
+        var formats = new AttachmentFormats(format, depthFormat, Extra: extraFormat, Extra2: extra2Format);
+        cmd.BindPipeline(FullscreenPipeline(p, in formats, s));
         p.Flush(cmd);
         cmd.Draw(3);
         cmd.EndRendering();
@@ -2489,12 +2477,28 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
     /// <summary>
     /// Compiles and caches the fullscreen pipeline for <paramref name="p"/> on <paramref name="format"/> ahead of first use.
     /// </summary>
-    internal void WarmPass(LegacyProgram p, InternalFormat format, DrawState state)
-    {
-        if (_pipelines.ContainsKey((p, format, InternalFormat.None, InternalFormat.None, InternalFormat.None, state))) return;
+    internal void WarmPass(LegacyProgram p, InternalFormat format, DrawState state) =>
+        WarmPass(p, new AttachmentFormats(format, InternalFormat.None), state);
 
-        _pipelines[(p, format, InternalFormat.None, InternalFormat.None, InternalFormat.None, state)] = Gpu.Pipelines.Get(
-            state.Pipeline(p.Program, p.VertexLayout([]), PrimitiveType.Triangles, new AttachmentFormats(format, InternalFormat.None), p.Name));
+    /// <summary>
+    /// Compiles and caches the fullscreen pipeline for <paramref name="p"/> and <paramref name="formats"/> ahead of first use.
+    /// </summary>
+    internal void WarmPass(LegacyProgram p, in AttachmentFormats formats, DrawState state) => FullscreenPipeline(p, in formats, state);
+
+    /// <summary>
+    /// Returns the cached fullscreen pipeline for <paramref name="p"/>, <paramref name="formats"/> and <paramref name="state"/>, building it once
+    /// on first lookup.
+    /// </summary>
+    GpuPipeline FullscreenPipeline(LegacyProgram p, in AttachmentFormats formats, DrawState state)
+    {
+        var key = (p, formats.Colour, formats.Depth, formats.Extra, formats.Extra2, state);
+        if (!_pipelines.TryGetValue(key, out var pipeline))
+        {
+            _pipelines[key] = pipeline = Gpu.Pipelines.Get(
+                state.Pipeline(p.Program, p.VertexLayout([]), PrimitiveType.Triangles, formats, p.Name));
+        }
+
+        return pipeline;
     }
 
     /// <summary>
@@ -3073,7 +3077,6 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
     /// The low-resolution particles' filter after the vendor upscaler (<see cref="LateParticles"/>).
     /// </summary>
     readonly LateParticles _lateParticles;
-
     /// <summary>
     /// The fire's light for the composite (<see cref="FireLight"/>).
     /// </summary>
@@ -3099,6 +3102,44 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
         Blend = new BlendState(true, BlendingFactor.One, BlendingFactor.OneMinusSrcAlpha),
         ColourMask = DrawState.Rgb,
     };
+    /// <summary>
+    /// Depth-always write state for <see cref="_particleDepthPass"/>.
+    /// </summary>
+    static readonly DrawState ParticleDepthState = PassState with { DepthTest = true, DepthWrite = true, Compare = DepthFunction.Always };
+    /// <summary>
+    /// Max-clamped red-channel blend state for <see cref="_particleCoveragePass"/> writing the upscaler's reactive mask.
+    /// </summary>
+    static readonly DrawState ParticleCoverageRedState = PassState with
+    {
+        // The FSR/MetalFX reactive mask is a confidence in [0, 1]; overlap must not add past 1.
+        Blend = new BlendState(true, BlendingFactor.One, BlendingFactor.One, BlendOperation.Max, BlendOperation.Max),
+        ColourMask = ColorMask.R,
+    };
+    /// <summary>
+    /// Additive alpha-channel blend state for <see cref="_particleCoveragePass"/> when TAA reads coverage from the motion target's alpha.
+    /// </summary>
+    static readonly DrawState ParticleCoverageAlphaState = PassState with
+    {
+        Blend = new BlendState(true, BlendingFactor.One, BlendingFactor.One),
+        ColourMask = ColorMask.A,
+    };
+
+    /// <summary>
+    /// Pre-builds the low-resolution and late-particle pipelines for <paramref name="pictureFormat"/> ahead of first use.
+    /// </summary>
+    internal void WarmLateParticles(InternalFormat pictureFormat)
+    {
+        _lateParticles.Warm(pictureFormat);
+        WarmPass(_particleDepthPass.P, new AttachmentFormats(InternalFormat.R32F, InternalFormat.DepthComponent24, 1), ParticleDepthState);
+        WarmPass(_particleSoftDepthPass.P, new AttachmentFormats(InternalFormat.R32F, InternalFormat.None, 1), PassState);
+        var sceneFormat = SceneTargets.Formats.Colour;
+        WarmPass(_particleCompositePass.P, sceneFormat, ParticleLowState);
+        if (ParticlesAfterUpscale || pictureFormat != sceneFormat) WarmPass(_particleCompositePass.P, pictureFormat, ParticleLowState);
+
+        WarmPass(_particleCoveragePass.P, _reactive?.Format ?? InternalFormat.R8, ParticleCoverageState(ColorMask.R));
+        if (Options.Upscale.Kind == UpscalerKind.Taa)
+            WarmPass(_particleCoveragePass.P, _motion?.Format ?? InternalFormat.Rgba16F, ParticleCoverageState(ColorMask.A));
+    }
 
     /// <summary>
     /// The render size in pixels of one world unit at distance 1 (vertical): what the particles use to tell big sprites from small ones; 0 when the
@@ -3164,7 +3205,7 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
             d.P.Set(d.Layer, layer);
             var depthTarget = depth.Attachment with { Load = LoadOp.Clear, DepthClear = DepthConvention.Clear };
             DrawPass(d.P, soft.Attachment with { Load = LoadOp.DontCare }, soft.Format, depthTarget,
-                depth.Format, lw, lh, lw, lh, PassState with { DepthTest = true, DepthWrite = true, Compare = DepthFunction.Always });
+                depth.Format, lw, lh, lw, lh, ParticleDepthState);
             CloseSegment();
         }
         Stamp("particle depth");
@@ -3304,6 +3345,16 @@ public sealed unsafe partial class PostProcess : IDisposable, IWorldPostChain
         Draw(c.P, target.Attachment, target.Format, targetWidth, targetHeight, targetWidth, targetHeight, ParticleLowState);
         CloseSegment();
     }
+
+    /// <summary>
+    /// Blend and channel mask state for <see cref="_particleCoveragePass"/> writing <paramref name="mask"/>.
+    /// </summary>
+    static DrawState ParticleCoverageState(ColorMask mask) => mask switch
+    {
+        ColorMask.R => ParticleCoverageRedState,
+        ColorMask.A => ParticleCoverageAlphaState,
+        _ => PassState with { Blend = new BlendState(true, BlendingFactor.One, BlendingFactor.One), ColourMask = mask },
+    };
 
     /// <summary>
     /// One low-resolution size's accumulation target (RGBA16F: colour added, opacity) and depth, at 1/<see cref="Divisor"/> of the render size.

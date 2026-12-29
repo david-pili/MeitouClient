@@ -101,13 +101,24 @@ label immediately, no pass reordering). `Uploader` tracks touched buffer and tex
 only on repeated writes to the same target or before image-to-image copies (`CopyTextureLayers` / `CopyTextureMips`) on the upload buffer;
 draw-buffer blits/mips/readback follow command order.
 
-A texture made while a frame is open gets its move from UNDEFINED to GENERAL on the frame's pre-frame buffer, submitted after any immediate
+A texture made while a frame is open gets its move from UNDEFINED to its active layout on the frame's pre-frame buffer, submitted after any immediate
 buffer: a texture cleared or filled on an immediate buffer passes that buffer to `GpuContext.CreateTexture(desc, cmd)`, so the move comes
 first. **Verified** (validation layer, #1740's save, Extreme, 2026-11-30): `LampTiles` cleared its atlas in UNDEFINED that way (the move after
 it lets a driver drop the clear); with the buffer passed the error is gone.
 
+Image layouts (`VulkanDevice.LayoutMode`, `MEITOU_OPTIMAL_LAYOUTS=general|unified|optimal`): defaults to `unified`
+(`VK_KHR_unified_image_layouts`, keeping `GENERAL` everywhere with driver unified-layout opt-in, falling back to `general` when unavailable);
+`optimal` tracks per-subresource layouts and inserts explicit transitions ([render-post](render-post.md) for upscaler interop).
+**Verified** (`VK_LAYER_KHRONOS_validation` sync validation, RADV GFX1201, Mesa `26.3.3`): `0` sync/layout errors in both `unified` and `optimal`;
+**Observed** neutral steady-state throughput vs `general` across 3x ABBA. `ReflectionPass` folds its MSAA resolve into `EndRendering` via
+`RenderTarget.ResolveView` and `Discard` (`MEITOU_FOLD_REFLECT_RESOLVE=0|1`, default `1`; Metal path compile-checked only, runtime-untested on
+macOS).
+
 Own GLSL through bundled shaderc; GlslProgramCompiler legacy cache3/native4, stage interface
-locations and SPIR-V binding shifts. LegacyProgram set0 named blocks/samplers pushed, set1 dynamic
+locations and SPIR-V binding shifts. `GlslProgramCompiler` keeps `OptimizationLevel.Zero` without post-reflection `spirv-opt`: **Verified**
+(RADV GFX1201, Mesa `26.3.3`, LLVM `23.1.8`, `swamp` and `hub` 4K Ultra TAA 3x ABBA): `spvOptimizerRegisterPerformancePasses` regressed
+`swamp` `frame` p50 by `+21.76%` (`gpu:gi +37.06%`, `traced sun` occupancy `16 -> 5` subgroups/SIMD, `penumbra filter` VGPR `120 -> 192` + spill,
+`lamp shadow own rays` spills `0 -> 13`), `hub` by `+9.70%`, and cold shader compilation by `+13.5 s` (`76.5 -> 90.0 s`). LegacyProgram set0 named blocks/samplers pushed, set1 dynamic
 loose uniforms; resolve handles ahead. Native program layouts come from reflection, not one
 assumed global set scheme. FrameGlobals publishes render-thread getters, Version invalidates
 resolution, ApplyCount permits within-application caching; jobs consume prepared values.
@@ -203,7 +214,12 @@ function, edit the file, start the game again: no rebuild. A changed C# source g
 ### Pipeline creation time
 
 A pipeline missing from `pipeline-cache.bin` (the first start after an update or a driver change) is made on the main thread under the loading
-screen's "the view". The NVIDIA driver's time to make one grows much faster than the number of inlined copies of the Meitou shadow receiver
+screen's "the view". When `VK_EXT_graphics_pipeline_library` is supported (`MEITOU_GPL=0|1`, default `1`), `GplPipelineCache` splits graphics
+pipelines into four reusable sub-libraries (vertex input, pre-rasterization shaders, fragment shader, fragment output interface), keyed by
+monotonic `VulkanProgram.Id` and pruned in `Forget` so recycled handles never alias, and links them on demand while a background worker
+re-links monolithic LTO pipelines (`MEITOU_GPL_LTO=0|1`, default `1`). **Verified** (RADV GFX1201, Mesa `26.3.2`/`26.3.3`, 3x ABBA): fast-linked
+GPL without LTO regressed steady-state raster passes `+7%–17%`, while background LTO restored full steady-state parity (`-0.33%` `hub 1440p`,
+`+0.22%` `swamp 4K`, `0` validation errors). The NVIDIA driver's time to make one grows much faster than the number of inlined copies of the Meitou shadow receiver
 (`kenshiShadowMeitou` and its cascade filter `msCascade`, 32 taps each) in it, so two groups of call sites were merged: `msCascades` reads a
 cascade and the next one it blends into through one `msCascade` call, and `kenshiLight` takes the sun's and the traced sun's shadow through one
 `kenshiShadow` call, a loop pass each. Other `kenshiShadow` calls are not merged: the character programs keep one more for the skin light

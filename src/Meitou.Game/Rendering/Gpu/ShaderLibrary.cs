@@ -150,6 +150,11 @@ internal sealed unsafe class VulkanProgram : IDisposable
     #region State
 
     /// <summary>
+    /// Monotonic counter for <see cref="Id"/> so GPL sub-library keys never alias recycled Vulkan module or layout handles.
+    /// </summary>
+    static long s_nextId;
+
+    /// <summary>
     /// The device the modules and layouts are made on.
     /// </summary>
     readonly VulkanDevice _device;
@@ -168,6 +173,7 @@ internal sealed unsafe class VulkanProgram : IDisposable
     internal VulkanProgram(VulkanDevice device, ProgramInfo info, DescriptorSetLayout[] setLayouts, DescriptorSetLayout[] ownedSetLayouts,
         PipelineLayout layout, bool pushDescriptors, ShaderStageFlags pushConstantStages, uint requiredSubgroupSize = 0)
     {
+        Id = (ulong)Interlocked.Increment(ref s_nextId);
         this._device = device;
         Info = info;
         SetLayouts = setLayouts;
@@ -190,6 +196,10 @@ internal sealed unsafe class VulkanProgram : IDisposable
 
 
 
+    /// <summary>
+    /// Monotonic backend program identifier (never reused after disposal).
+    /// </summary>
+    public ulong Id { get; }
     /// <summary>
     /// The engine's compile result.
     /// </summary>

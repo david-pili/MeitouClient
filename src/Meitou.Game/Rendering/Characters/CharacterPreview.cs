@@ -151,6 +151,19 @@ internal sealed class PreviewResolve : IDisposable
     }
 
     /// <summary>
+    /// Pre-builds the resolve pipeline for <paramref name="format"/> ahead of the first enhanced portrait, icon, or preview stage resolve.
+    /// </summary>
+    public void Warm(InternalFormat format)
+    {
+        if (_pipelines.ContainsKey(format)) return;
+
+        var formats = new AttachmentFormats(format, InternalFormat.None, 1);
+        var state = DrawState.For(formats, false);
+        _pipelines[format] = _gpu.Pipelines.Get(state.Pipeline(_program.Program, _program.VertexLayout([]), PrimitiveType.Triangles, formats,
+            _program.Name));
+    }
+
+    /// <summary>
     /// Resolves <paramref name="from"/> into the <paramref name="regions"/> of <paramref name="into"/> (each its destination pixels; the source holds
     /// each from its corner, <see cref="PreviewLook.Supersample"/> times larger), outside any pass; the rest of <paramref name="into"/> keeps what it
     /// holds.

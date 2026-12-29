@@ -27,6 +27,12 @@ internal sealed unsafe partial class CharacterRenderer
     bool _hoverMaskPass;
 
     /// <summary>
+    /// Whether both hover mask pipelines (<see cref="_hoverMaskProg"/> and <see cref="_portraitProg"/>) have been warmed on
+    /// <c>Srgb8Alpha8</c>/<c>DepthComponent24</c>.
+    /// </summary>
+    bool _hoverPipelineWarmed;
+
+    /// <summary>
     /// This frame's masks (empty when nothing is outlined).
     /// </summary>
     public IReadOnlyList<HoverMask> HoverMasks => _hoverMasks;
@@ -153,6 +159,31 @@ internal sealed unsafe partial class CharacterRenderer
         Gpu.EndHostPass(cmd);
         cmd.EndRendering();
         Gpu.EndNative(cmd);
+    }
+
+    /// <summary>
+    /// Pre-builds both hover mask pipelines (<c>maskOnly: true</c> via <see cref="_hoverMaskProg"/> and <c>maskOnly: false</c> via
+    /// <see cref="_portraitProg"/>) on <c>Srgb8Alpha8</c>/<c>DepthComponent24</c> and the enhanced preview resolve pipelines (<c>Rgba8</c>,
+    /// <c>Srgb8Alpha8</c>) ahead of first hover, icon, or portrait resolve.
+    /// </summary>
+    internal void WarmHoverPipeline()
+    {
+        if (_hoverPipelineWarmed) return;
+
+        _hoverPipelineWarmed = true;
+        var portraitProg = _portraitProg ??= MakeColour(LightingMode.Full, Gpu.Shaders.DiscardNeedsLateDepth, feedback: false, worldOnly: false);
+        Span<LegacyProgram.Attribute?> attributes = stackalloc LegacyProgram.Attribute?[16];
+        GpuVertex.CharacterFormats().AsSpan().CopyTo(attributes);
+        AddInstanceAttributes(attributes);
+        var formats = new AttachmentFormats(InternalFormat.Srgb8Alpha8, InternalFormat.DepthComponent24, 1);
+        var state = DrawState.SceneDepth(formats) with { Cull = CullMode.None, ColourMask = DrawState.Rgba };
+        Gpu.Pipelines.Get(state.Pipeline(_hoverMaskProg.P, _hoverMaskProg.Layout(attributes), PrimitiveType.Triangles, formats,
+            "characters hover mask"));
+        Gpu.Pipelines.Get(state.Pipeline(portraitProg.P, portraitProg.Layout(attributes), PrimitiveType.Triangles, formats, "characters"));
+
+        _preview ??= new PreviewResolve(Gpu);
+        _preview.Warm(InternalFormat.Rgba8);
+        _preview.Warm(InternalFormat.Srgb8Alpha8);
     }
 
     /// <summary>
