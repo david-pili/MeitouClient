@@ -311,10 +311,11 @@ public sealed unsafe class CommandList : IGpuCommandList
     /// </summary>
     void PrepareRenderingBarriers(in RenderingDesc d)
     {
-        if (_ctx.SegmentTouched.Count > 0)
+        var touched = _ctx.TouchedSet(this);
+        if (touched.Count > 0)
         {
             _keepTouched.Clear();
-            foreach (var t in _ctx.SegmentTouched)
+            foreach (var t in touched)
             {
                 if (OverlapsAttachment(in t, in d))
                 {
@@ -326,8 +327,8 @@ public sealed unsafe class CommandList : IGpuCommandList
                     _device.ReadLayout(t.IsDepth), PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, _barriers);
             }
 
-            _ctx.SegmentTouched.Clear();
-            foreach (var k in _keepTouched) _ctx.SegmentTouched.Add(k);
+            touched.Clear();
+            foreach (var k in _keepTouched) touched.Add(k);
             _keepTouched.Clear();
         }
 

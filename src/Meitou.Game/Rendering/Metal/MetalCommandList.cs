@@ -255,7 +255,7 @@ public sealed class MetalCommandList : IGpuCommandList
             attachment.ResolveTexture = _ctx.ViewTexture(target.ResolveView);
             attachment.ResolveLevel = 0;
             attachment.ResolveSlice = 0;
-            attachment.StoreAction = target.Discard
+            attachment.StoreAction = target.Discard && !_ctx.StoreAll
                 ? MTLStoreAction.MultisampleResolve
                 : MTLStoreAction.StoreAndMultisampleResolve;
         }
@@ -264,7 +264,7 @@ public sealed class MetalCommandList : IGpuCommandList
             attachment.ResolveTexture = default;
             attachment.ResolveLevel = 0;
             attachment.ResolveSlice = 0;
-            attachment.StoreAction = target.Discard
+            attachment.StoreAction = target.Discard && !_ctx.StoreAll
                 ? MTLStoreAction.DontCare
                 : _ctx.StoreActionFor(target.View, depth: false);
         }

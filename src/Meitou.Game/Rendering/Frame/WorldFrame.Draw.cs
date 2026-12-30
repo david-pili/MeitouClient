@@ -279,13 +279,7 @@ static partial class WorldFrame
         if (gpu.Foliage is not null) gpu.Terrain.WarmRockBake(new AttachmentFormats(InternalFormat.Rgba8, InternalFormat.DepthComponent24, 1));
 
         var pictureFormat = f.Post.Target?.Desc.Format ?? InternalFormat.Rgba8;
-        int reflectionSamples = 0;
-        if (gpu.Reflection is { Level: > 0 } reflection)
-        {
-            int maxSamples = f.Post.Context.MaxSampleCount;
-            reflectionSamples = 1;
-            while (reflectionSamples * 2 <= reflection.Samples && reflectionSamples * 2 <= maxSamples) reflectionSamples *= 2;
-        }
+        int reflectionSamples = gpu.Reflection is { Level: > 0 } reflection ? reflection.TargetSamples : 0;
 
         gpu.Decals?.WarmPipeline(f.Post.SceneTargets.Formats.Colour);
         gpu.HoverOutline?.WarmPipeline(pictureFormat);

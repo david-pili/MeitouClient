@@ -128,6 +128,11 @@ public sealed unsafe class VulkanDevice : IDisposable
     };
 
     /// <summary>
+    /// Whether <c>VK_EXT_graphics_pipeline_library</c> is requested (<c>MEITOU_GPL=0</c> skips enabling the GPL device extensions).
+    /// </summary>
+    static bool GplRequested() => Environment.GetEnvironmentVariable("MEITOU_GPL") != "0";
+
+    /// <summary>
     /// Stores the options and loads the Vulkan API; the instance and device are made by <see cref="Initialize"/>.
     /// </summary>
     VulkanDevice(VulkanDeviceOptions options)
@@ -1972,7 +1977,7 @@ public sealed unsafe class VulkanDevice : IDisposable
         bool extVid = have.Contains("VK_EXT_vertex_input_dynamic_state");
         bool extPush = have.Contains("VK_KHR_push_descriptor");
         bool extBary = have.Contains("VK_KHR_fragment_shader_barycentric");
-        bool extGpl = have.Contains("VK_KHR_pipeline_library") && have.Contains("VK_EXT_graphics_pipeline_library");
+        bool extGpl = GplRequested() && have.Contains("VK_KHR_pipeline_library") && have.Contains("VK_EXT_graphics_pipeline_library");
         OffersRayQuery = have.Contains("VK_KHR_acceleration_structure") && have.Contains("VK_KHR_ray_query")
             && have.Contains("VK_KHR_deferred_host_operations");
         bool extRay = _options.RayTracing && OffersRayQuery;

@@ -493,11 +493,6 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     #region State
 
     /// <summary>
-    /// Whether <c>VK_EXT_graphics_pipeline_library</c> is enabled (<c>MEITOU_GPL=0</c> forces monolithic pipelines).
-    /// </summary>
-    static readonly bool GplEnabled = Environment.GetEnvironmentVariable("MEITOU_GPL") != "0";
-
-    /// <summary>
     /// Whether fast-linked GPL pipelines are re-compiled monolithically on a background worker (<c>MEITOU_GPL_LTO=0</c> disables).
     /// </summary>
     static readonly bool GplLtoEnabled = Environment.GetEnvironmentVariable("MEITOU_GPL_LTO") != "0";
@@ -571,7 +566,7 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
         this._device = device;
         this._shaders = shaders;
         _faults = new PipelineFaultGuard(device.PipelineFaultFolder, device.DeviceName, device.DriverVersion);
-        if (device.HasGraphicsPipelineLibrary && GplEnabled)
+        if (device.HasGraphicsPipelineLibrary)
         {
             _gpl = new GplPipelineCache(device);
             if (GplLtoEnabled)
@@ -759,42 +754,58 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
     {
         var p = _shaders.Backend(d.Program);
         if (p.VertexModule.Handle == 0 || p.FragmentModule.Handle == 0) throw new ArgumentException($"{p.Name}: not a graphics program");
+
         programId = p.Id;
         gplLinked = false;
         var fragmentModule = fragment.Handle != 0 ? fragment : p.FragmentModule;
-        var extraMask = p.FragmentReflection?.Outputs.Any(o => o.Location == 1) == true ? DrawState.Rgba : ColorMask.None;
-        var extra2Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 2) == true ? DrawState.Rgba : ColorMask.None;
-        var extra3Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 3) == true ? DrawState.Rgba : ColorMask.None;
+        var (extraMask, extra2Mask, extra3Mask) = ExtraMasks(p);
         LogCreation(d, p);
         Pipeline handle;
-        using (var making = _faults.Enter(d.Name, p.Name))
+        if (_gpl is not null && fragment.Handle == 0)
         {
-            if (_gpl is not null && fragment.Handle == 0)
+            try
             {
-                try
-                {
-                    handle = _gpl.CreateGraphics(d, p, extraMask, extra2Mask, extra3Mask);
-                    gplLinked = true;
-                }
-                catch (VulkanException e) when (e.Result is not (Result.ErrorDeviceLost or Result.ErrorOutOfDeviceMemory or Result.ErrorOutOfHostMemory))
-                {
-                    Console.WriteLine($"pipeline  GPL fallback to monolithic for {Named(d.Name, p.Name)}: {e.Message}");
-                    handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragmentModule, p.Layout, d.Vertex.Inputs, d.Topology,
-                        d.Targets, d.Blend, d.ColourMask, d.Polygon, d.AlphaToCoverage, d.DepthClamp, extraMask, p.TessControlModule,
-                        p.TessEvaluationModule, extra2Mask, p.FragmentDiscards, extra3Mask);
-                }
+                using var making = _faults.Enter(d.Name, p.Name);
+                handle = _gpl.CreateGraphics(d, p, extraMask, extra2Mask, extra3Mask);
+                making.Made();
+                gplLinked = true;
             }
-            else
+            catch (VulkanException e) when (e.Result is not (Result.ErrorDeviceLost or Result.ErrorOutOfDeviceMemory or Result.ErrorOutOfHostMemory))
             {
-                handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragmentModule, p.Layout, d.Vertex.Inputs, d.Topology, d.Targets,
-                    d.Blend, d.ColourMask, d.Polygon, d.AlphaToCoverage, d.DepthClamp, extraMask, p.TessControlModule, p.TessEvaluationModule,
-                    extra2Mask, p.FragmentDiscards, extra3Mask);
+                Console.WriteLine($"pipeline  GPL fallback to monolithic for {Named(d.Name, p.Name)}: {e.Message}");
+                handle = CreateMonolithicGuarded(in d, p, fragmentModule, extraMask, extra2Mask, extra3Mask);
             }
-
-            making.Made();
+        }
+        else
+        {
+            handle = CreateMonolithicGuarded(in d, p, fragmentModule, extraMask, extra2Mask, extra3Mask);
         }
 
         if (d.Name.Length > 0) _device.SetName(ObjectType.Pipeline, handle.Handle, d.Name);
+        return handle;
+    }
+
+    /// <summary>
+    /// Colour write masks for optional extra colour attachments (locations 1..3) declared by <paramref name="p"/>'s fragment shader.
+    /// </summary>
+    static (ColorMask Extra, ColorMask Extra2, ColorMask Extra3) ExtraMasks(VulkanProgram p) =>
+    (
+        p.FragmentReflection?.Outputs.Any(o => o.Location == 1) == true ? DrawState.Rgba : ColorMask.None,
+        p.FragmentReflection?.Outputs.Any(o => o.Location == 2) == true ? DrawState.Rgba : ColorMask.None,
+        p.FragmentReflection?.Outputs.Any(o => o.Location == 3) == true ? DrawState.Rgba : ColorMask.None
+    );
+
+    /// <summary>
+    /// Compiles a monolithic graphics pipeline inside <see cref="PipelineFaultGuard"/> and records it as made on success.
+    /// </summary>
+    Pipeline CreateMonolithicGuarded(in GraphicsPipelineDesc desc, VulkanProgram p, ShaderModule fragment, ColorMask extraMask,
+        ColorMask extra2Mask, ColorMask extra3Mask)
+    {
+        using var making = _faults.Enter(desc.Name, p.Name);
+        var handle = PipelineFactory.CreateGraphics(_device, p.VertexModule, fragment, p.Layout, desc.Vertex.Inputs, desc.Topology,
+            desc.Targets, desc.Blend, desc.ColourMask, desc.Polygon, desc.AlphaToCoverage, desc.DepthClamp, extraMask, p.TessControlModule,
+            p.TessEvaluationModule, extra2Mask, p.FragmentDiscards, extra3Mask);
+        making.Made();
         return handle;
     }
 
@@ -827,12 +838,8 @@ public sealed unsafe class PipelineLibrary : IGpuPipelines, IDisposable
                 Pipeline optimized = default;
                 try
                 {
-                    var extraMask = p.FragmentReflection?.Outputs.Any(o => o.Location == 1) == true ? DrawState.Rgba : ColorMask.None;
-                    var extra2Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 2) == true ? DrawState.Rgba : ColorMask.None;
-                    var extra3Mask = p.FragmentReflection?.Outputs.Any(o => o.Location == 3) == true ? DrawState.Rgba : ColorMask.None;
-                    optimized = PipelineFactory.CreateGraphics(_device, p.VertexModule, p.FragmentModule, p.Layout, desc.Vertex.Inputs,
-                        desc.Topology, desc.Targets, desc.Blend, desc.ColourMask, desc.Polygon, desc.AlphaToCoverage, desc.DepthClamp,
-                        extraMask, p.TessControlModule, p.TessEvaluationModule, extra2Mask, p.FragmentDiscards, extra3Mask);
+                    var (extraMask, extra2Mask, extra3Mask) = ExtraMasks(p);
+                    optimized = CreateMonolithicGuarded(in desc, p, p.FragmentModule, extraMask, extra2Mask, extra3Mask);
                     if (desc.Name.Length > 0) _device.SetName(ObjectType.Pipeline, optimized.Handle, desc.Name);
                 }
                 catch

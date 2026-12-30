@@ -446,6 +446,32 @@ public sealed class ReflectionPass : IDisposable
     #region Render targets
 
     /// <summary>
+    /// The multisample count the reflection targets will use for the current <see cref="Samples"/> and device limit (0 when single-sample).
+    /// </summary>
+    internal int EffectiveSamples => SupportedSamples(Samples, Gpu.MaxSampleCount);
+
+    /// <summary>
+    /// The attachment sample count for <see cref="Samples"/> (1 when single-sample, or the MSAA count).
+    /// </summary>
+    internal int TargetSamples => Math.Max(EffectiveSamples, 1);
+
+    /// <summary>
+    /// Rounds <paramref name="requested"/> down to a supported power-of-two sample count at most <paramref name="maxSupported"/>, or 0 when
+    /// single-sample.
+    /// </summary>
+    internal static int SupportedSamples(int requested, int maxSupported)
+    {
+        // The API's sample counts are powers of two; a requested odd count (or one above the device's) takes the next lower supported count rather
+        // than making an invalid texture.
+        int limit = Math.Min(requested, maxSupported);
+        if (limit <= 1) return 0;
+
+        int samples = 1;
+        while (samples <= limit / 2) samples *= 2;
+        return samples;
+    }
+
+    /// <summary>
     /// Makes the targets for <paramref name="w"/> x <paramref name="h"/> at the asked <see cref="Samples"/> (the next lower count the device
     /// supports); nothing when they match.
     /// </summary>
@@ -459,26 +485,21 @@ public sealed class ReflectionPass : IDisposable
 
         // The picture is drawn multisampled and resolved: the mirrored shoreline, fences and rooflines are hard edges, and
         // without it each texel of the half-resolution image is a visible stair step that the wave distortion then smears.
-        // The API's sample counts are powers of two; a requested odd count (or one above the device's) takes the next
-        // lower supported count rather than making an invalid texture.
-        int maxSamples = Gpu.MaxSampleCount;
-        _samples = 1;
-        while (_samples * 2 <= Samples && _samples * 2 <= maxSamples) _samples *= 2;
-        if (_samples <= 1) _samples = 0;
-        GpuTexture Target(InternalFormat format, TextureUse use, int count, string name, bool privateMemory) =>
-            Gpu.CreateTexture(new TextureDesc(format, w, h, Samples: Math.Max(count, 1), Use: use, Name: name, Private: privateMemory)
+        _samples = EffectiveSamples;
+        GpuTexture Target(InternalFormat format, TextureUse use, string name, bool privateMemory) =>
+            Gpu.CreateTexture(new TextureDesc(format, w, h, Samples: Math.Max(_samples, 1), Use: use, Name: name, Private: privateMemory)
             {
                 Transient = TransientLifetime.Single(TransientPhase.Reflection),
             });
         if (_samples == 0)
         {
-            _depth = Target(InternalFormat.DepthComponent24, TextureUse.DepthTarget | TextureUse.Sampled, 1, "reflection depth", false);
+            _depth = Target(InternalFormat.DepthComponent24, TextureUse.DepthTarget | TextureUse.Sampled, "reflection depth", false);
             return;
         }
 
         // Multisample render targets are not CPU-visible on Metal: their storage is private (Vulkan ignores the hint).
-        _msColour = Target(InternalFormat.Rgba16F, TextureUse.ColourTarget | TextureUse.TransferSrc, _samples, "reflection colour msaa", true);
-        _msDepth = Target(InternalFormat.DepthComponent24, TextureUse.DepthTarget | TextureUse.Sampled, _samples, "reflection depth msaa", true);
+        _msColour = Target(InternalFormat.Rgba16F, TextureUse.ColourTarget | TextureUse.TransferSrc, "reflection colour msaa", true);
+        _msDepth = Target(InternalFormat.DepthComponent24, TextureUse.DepthTarget | TextureUse.Sampled, "reflection depth msaa", true);
     }
 
     /// <summary>

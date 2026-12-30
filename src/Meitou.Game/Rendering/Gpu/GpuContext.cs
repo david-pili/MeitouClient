@@ -638,22 +638,30 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         vk.CmdPipelineBarrier2(cb, &info);
     }
 
+    #endregion
+
     #region Layout tracking
 
     /// <summary>
-    /// Subresources written or moved out of read layout during the currently open native segment.
+    /// Subresources written or moved out of read layout during the currently open native segment or immediate batch.
     /// </summary>
-    internal readonly HashSet<TouchedSubresource> SegmentTouched = [];
+    readonly HashSet<TouchedSubresource> _segmentTouched = [];
 
     /// <summary>
     /// Subresources written or moved out of read layout during the open frame's upload/pre-frame command buffer.
     /// </summary>
-    internal readonly HashSet<TouchedSubresource> PreFrameTouched = [];
+    readonly HashSet<TouchedSubresource> _preFrameTouched = [];
 
     /// <summary>
     /// Reusable scratch barrier list for end-of-segment and end-of-upload layout restoration.
     /// </summary>
     readonly List<ImageMemoryBarrier2> _endLayoutBarriers = [];
+
+    /// <summary>
+    /// Returns the touched-subresource tracking set corresponding to <paramref name="list"/> (<see cref="_preFrameTouched"/> or
+    /// <see cref="_segmentTouched"/>).
+    /// </summary>
+    internal HashSet<TouchedSubresource> TouchedSet(CommandList list) => list.IsPreFrame ? _preFrameTouched : _segmentTouched;
 
     /// <summary>
     /// Records a subresource box of a sampled texture as requiring restoration to read layout before subsequent passes/frames read it.
@@ -667,7 +675,7 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         int m = levels <= 0 ? texture.Desc.Levels - baseLevel : levels;
         bool isDepth = texture.Desc.IsDepth && texture.Desc.Use.HasFlag(TextureUse.DepthTarget);
         var entry = new TouchedSubresource(texture.Index, baseLevel, m, baseLayer, l, isDepth);
-        (list.IsPreFrame ? PreFrameTouched : SegmentTouched).Add(entry);
+        TouchedSet(list).Add(entry);
     }
 
     /// <summary>
@@ -681,18 +689,19 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
         if (meta.TextureIndex <= 0 || (Device.TextureAt(meta.TextureIndex).Desc.Use & TextureUse.Sampled) == 0) return;
 
         var entry = new TouchedSubresource(meta.TextureIndex, meta.BaseLevel, meta.Levels, meta.BaseLayer, meta.Layers, meta.IsDepth);
-        (list.IsPreFrame ? PreFrameTouched : SegmentTouched).Add(entry);
+        TouchedSet(list).Add(entry);
     }
 
     /// <summary>
-    /// Transitions any subresources remaining in <see cref="SegmentTouched"/> back to their read layout on <paramref name="segment"/>.
+    /// Transitions any subresources remaining in the touched set for <paramref name="segment"/> back to their read layout on
+    /// <paramref name="segment"/>.
     /// </summary>
-    internal void EndSegmentLayouts(CommandList segment) => FlushTouchedToRead(segment.Handle, SegmentTouched);
+    internal void EndSegmentLayouts(CommandList segment) => FlushTouchedToRead(segment.Handle, TouchedSet(segment));
 
     /// <summary>
-    /// Transitions any subresources remaining in <see cref="PreFrameTouched"/> back to their read layout on <paramref name="upload"/>.
+    /// Transitions any subresources remaining in <see cref="_preFrameTouched"/> back to their read layout on <paramref name="upload"/>.
     /// </summary>
-    internal void EndPreFrameLayouts(CommandBuffer upload) => FlushTouchedToRead(upload, PreFrameTouched);
+    internal void EndPreFrameLayouts(CommandBuffer upload) => FlushTouchedToRead(upload, _preFrameTouched);
 
     /// <summary>
     /// Transitions all <paramref name="touched"/> entries back to their read layout on <paramref name="cb"/> and clears the set.
@@ -737,8 +746,6 @@ public sealed unsafe partial class GpuContext : IDisposable, IGpuContext
 
         barriers.Clear();
     }
-
-    #endregion
 
     #endregion
 

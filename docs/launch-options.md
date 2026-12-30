@@ -611,7 +611,7 @@ All environment variables starting with `MEITOU_` are automatically recorded in 
 | `MEITOU_TERRAIN_RESOLVE` | `src/Meitou.Game/Rendering/Post/PostProcess.TerrainResolve.cs` | `0`: draws terrain patches twice instead of resolving terrain colour in a post pass (A/B test). |
 | `MEITOU_FOLD_REFLECT_RESOLVE` | `src/Meitou.Game/Rendering/Frame/ReflectionPass.cs` | `0`: disables folding reflection MSAA resolve into `EndRendering` and uses the legacy resolve pass (default: `1`, folded). |
 | `MEITOU_OPTIMAL_LAYOUTS` | `src/Meitou.Game/Rendering/Gpu/Core/VulkanDevice.cs` | Vulkan image layout strategy (`general`, `unified`, or `optimal`; default: `unified`, falling back to `general`). |
-| `MEITOU_GPL` | `src/Meitou.Game/Rendering/Gpu/Pipelines.cs` | `0`: disables `VK_EXT_graphics_pipeline_library` four-part pipeline splitting and creates monolithic pipelines directly (default: `1` when supported). |
+| `MEITOU_GPL` | `src/Meitou.Game/Rendering/Gpu/Core/VulkanDevice.cs` | `0`: skips enabling the GPL device extensions (`VK_KHR_pipeline_library`, `VK_EXT_graphics_pipeline_library`) as well as four-part pipeline splitting, creating monolithic pipelines directly (default: `1` when supported). |
 | `MEITOU_GPL_LTO` | `src/Meitou.Game/Rendering/Gpu/Pipelines.cs` | `0`: disables background monolithic LTO re-linking of fast-linked GPL pipelines (default: `1`). |
 | `MEITOU_TITLE_AMBUSH` | `src/Meitou.Game/Title/TitleAmbush.cs` | `1`: forces the rare title-screen ambush event; `0`: disables it (unset rolls 1 in 5000). |
 | `MEITOU_TERRAIN_RELIEF_PASS` | `src/Meitou.Game/Rendering/Terrain/TerrainLateColour.cs` | `0`: the ground parallax marches in the terrain's resolve instead of a pass of its own (A/B). |

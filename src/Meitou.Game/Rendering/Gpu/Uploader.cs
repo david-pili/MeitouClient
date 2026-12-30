@@ -340,11 +340,12 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
     {
         if (_ctx.Device.OptimalLayouts && _batchTouched.Count > 0)
         {
+            var touched = _ctx.TouchedSet(Commands);
             foreach (var t in _batchTouched)
             {
                 _ctx.Device.PlanTransition(t.TextureIndex, t.BaseLevel, t.Levels, t.BaseLayer, t.Layers,
                     _ctx.Device.ReadLayout(t.IsDepth), PipelineStageFlags2.AllCommandsBit, AccessFlags2.ShaderReadBit, _barriers);
-                if (!_immediate) _ctx.PreFrameTouched.Remove(t);
+                if (!_immediate) touched.Remove(t);
             }
 
             GpuContext.FlushBarriers(_ctx.Device.Vk, Commands.Handle, _barriers);
@@ -353,6 +354,7 @@ public sealed unsafe class UploadBatch : IGpuUploadBatch
         _batchTouched.Clear();
         if (!_immediate) return;
 
+        _ctx.EndSegmentLayouts(Commands);
         _ctx.Device.EndImmediate(Commands.Handle);
         foreach (var b in _staging) _ctx.Device.Allocator.Free(b);
 
