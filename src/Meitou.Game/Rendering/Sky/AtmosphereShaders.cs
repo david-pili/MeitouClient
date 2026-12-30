@@ -669,6 +669,7 @@ static class AtmosphereShaders
         float atmoMetalDiffuse = 0.0;   // how much of a metal's diffuse is kept (Meitou's estimated metal, kenshiLight)
         float atmoAo = 1.0;   // baked ambient occlusion from a PBR mask's alpha channel (1.0 for vanilla materials; active only under OBJ_PBR_MASKS / CHAR_PBR_MASKS)
         vec3 atmoSurfaceNormal = vec3(0.0);   // the surface's own normal under its normal map (terrain, objects), set before kenshiLight; zero: none
+        vec3 atmoSpecNormal = vec3(0.0);      // pre-normal-map normal for specular AA when different from n (characters); zero: use n
         // The normal the indirect light (the sky's ambient, the probes and the radiance cache) takes where it is not n; zero: n. The ground's contact
         // heap
         // on an object sets the ground's own (Shaders.MeshFragment groundBlendSurface), so it takes the terrain's indirect light and hue beside it.
@@ -681,6 +682,17 @@ static class AtmosphereShaders
             return normalize(mix(atmoSurfaceNormal, n, smoothstep(0.1, 0.4, dot(atmoSurfaceNormal, uAtmoLight.xyz))));
         }
         float atmoTranslucency = 0.0;   // how much sun a cut-out surface lets through from behind (objects.hlsl TRANSPARENCY)
+        #ifdef MEITOU_FRAGMENT
+        // Normal for screen-space specular AA derivatives: the caller's pre-normal-map normal when set, else n.
+        vec3 atmoSpecAaNormal(vec3 n) { return dot(atmoSpecNormal, atmoSpecNormal) > 0.5 ? atmoSpecNormal : n; }
+        // Tokuyoshi & Kaplanyan screen-space normal-variance roughness widening (sigma^2 = 0.25, threshold = 0.18 in alpha^2 space).
+        vec2 atmoSpecAa(float alphaSqr, vec3 dx, vec3 dy)
+        {
+            float specVar = 0.25 * (dot(dx, dx) + dot(dy, dy));
+            float widened = min(alphaSqr + min(2.0 * specVar, 0.18), 1.0);
+            return vec2(sqrt(widened), widened);
+        }
+        #endif
         // The character editor's stage and the portraits: the game's rtt.hlsl (docs/characters.md "Character editor"): one punctual light of colour key, 0.6 on
         // the stage and 0.7 for portraits (CalcPunctualLight: diffuse pi * N.L * (1 - 0.04), GGX specular for roughness 1 - 0.99 * gloss, specular colour 0.04)
         // plus the environment light of the irradiance and specular cubes (CalcEnvironmentLight), times the exposure 0.5, stored as it is in an 8-bit target
@@ -697,14 +709,13 @@ static class AtmosphereShaders
             float nl = clamp(dot(n, l), 0.0, 1.0), lh = clamp(dot(l, hv), 0.0, 1.0), nh = clamp(dot(n, hv), 0.0, 1.0), nv = clamp(dot(n, v), 0.0, 1.0);
             float rough = 1.0 - gloss * 0.99, alpha = rough * rough, alphaSqr = alpha * alpha;
             #ifdef MEITOU_FRAGMENT
-            vec3 specAaDx = dFdx(n);
-            vec3 specAaDy = dFdy(n);
+            vec3 specAaDx = dFdx(atmoSpecAaNormal(n));
+            vec3 specAaDy = dFdy(atmoSpecAaNormal(n));
             if (uLightModel.x > 0.5)
             {
-                // Tokuyoshi & Kaplanyan screen-space normal-variance roughness widening (sigma^2 = 0.25, threshold = 0.18 in alpha^2 space).
-                float specVar = 0.25 * (dot(specAaDx, specAaDx) + dot(specAaDy, specAaDy));
-                alphaSqr = min(alphaSqr + min(2.0 * specVar, 0.18), 1.0);
-                alpha = sqrt(alphaSqr);
+                vec2 specAa = atmoSpecAa(alphaSqr, specAaDx, specAaDy);
+                alpha = specAa.x;
+                alphaSqr = specAa.y;
             }
             #endif
             float denom = max(1e-6, nh * nh * (alphaSqr - 1.0) + 1.0);
@@ -859,14 +870,13 @@ static class AtmosphereShaders
             gloss = clamp(gloss, 0.0, 1.0);
             float roughness = 1.0 - gloss * 0.99, a = roughness * roughness, a2 = a * a;
             #if defined(MEITOU_FRAGMENT) && !defined(TERRAIN_RESOLVE)
-            vec3 specAaDx = dFdx(n);
-            vec3 specAaDy = dFdy(n);
+            vec3 specAaDx = dFdx(atmoSpecAaNormal(n));
+            vec3 specAaDy = dFdy(atmoSpecAaNormal(n));
             if (uLightModel.x > 0.5)
             {
-                // Tokuyoshi & Kaplanyan screen-space normal-variance roughness widening (sigma^2 = 0.25, threshold = 0.18 in alpha^2 space).
-                float specVar = 0.25 * (dot(specAaDx, specAaDx) + dot(specAaDy, specAaDy));
-                a2 = min(a2 + min(2.0 * specVar, 0.18), 1.0);
-                a = sqrt(a2);
+                vec2 specAa = atmoSpecAa(a2, specAaDx, specAaDy);
+                a = specAa.x;
+                a2 = specAa.y;
             }
             #endif
             vec3 diffuse = ATMO_PI * diffuseNl * sun * fresnelDiffuse;

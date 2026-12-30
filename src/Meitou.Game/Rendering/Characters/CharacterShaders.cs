@@ -1225,6 +1225,7 @@ static class CharacterShaders
             #ifdef CHAR_PBR_MASKS
             atmoAo = surfaceAo;
             #endif
+            atmoSpecNormal = geometric;
             atmoReceiver = 3;
             if (view.fogDistance > 0.0 && uAtmoParams.x > 0.5)
             {
